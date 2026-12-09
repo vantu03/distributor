@@ -1,0 +1,307 @@
+// SPDX-License-Identifier: MIT
+#include "package/Metadata.hpp"
+
+#include "foundation/Runtime.hpp"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <format>
+#include <set>
+
+namespace distributor::package {
+
+using nlohmann::json;
+
+namespace {
+
+Result<json> parse_object(std::string_view text, std::string_view what) {
+    json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) return fail(Errc::corrupt, std::string(what) + " is not a JSON object");
+    return j;
+}
+
+Result<std::string> str(const json& j, const char* key, std::string_view what, bool required = true) {
+    const auto it = j.find(key);
+    if (it == j.end() || it->is_null()) {
+        if (!required) return std::string();
+        return fail(Errc::corrupt, std::format("{}: missing '{}'", what, key));
+    }
+    if (!it->is_string()) return fail(Errc::corrupt, std::format("{}: '{}' must be a string", what, key));
+    return it->get<std::string>();
+}
+
+Result<std::uint64_t> uint(const json& j, const char* key, std::string_view what) {
+    const auto it = j.find(key);
+    if (it == j.end() || !it->is_number_unsigned()) {
+        return fail(Errc::corrupt, std::format("{}: '{}' must be a non-negative integer", what, key));
+    }
+    return it->get<std::uint64_t>();
+}
+
+Result<std::int64_t> timestamp(const json& j, const char* key, std::string_view what, bool required = true) {
+    DIST_ASSIGN(const std::string text, str(j, key, what, required));
+    if (text.empty()) return std::int64_t{0};
+    return platform::parse_rfc3339(text);
+}
+
+Result<> check_type(const json& j, std::string_view type, std::string_view what) {
+    DIST_ASSIGN(const std::string t, str(j, "_type", what));
+    if (t != type) return fail(Errc::corrupt, std::format("{}: _type is '{}', expected '{}'", what, t, type));
+    DIST_ASSIGN(const std::uint64_t spec, uint(j, "spec_version", what));
+    if (spec != metadata_spec_version) {
+        return fail(Errc::incompatible, std::format("{}: unsupported spec_version {}", what, spec));
+    }
+    return {};
+}
+
+Result<RoleKeys> parse_role(const json& roles, const char* name, const std::map<std::string, crypto::PublicKey>& keys) {
+    const auto it = roles.find(name);
+    if (it == roles.end() || !it->is_object()) return fail(Errc::corrupt, std::format("root: missing role '{}'", name));
+    RoleKeys role;
+    DIST_ASSIGN(const std::uint64_t threshold, uint(*it, "threshold", "root role"));
+    const auto ids = it->find("keyids");
+    if (ids == it->end() || !ids->is_array()) return fail(Errc::corrupt, "root role: keyids must be an array");
+    std::set<std::string> unique;
+    for (const auto& id : *ids) {
+        if (!id.is_string()) return fail(Errc::corrupt, "root role: key id must be a string");
+        const std::string s = id.get<std::string>();
+        if (!keys.contains(s)) return fail(Errc::corrupt, "root role references unknown key " + s);
+        if (unique.insert(s).second) role.key_ids.push_back(s);
+    }
+    if (threshold == 0 || threshold > role.key_ids.size()) {
+        return fail(Errc::corrupt, std::format("root role '{}': threshold {} with {} keys", name, threshold,
+                                               role.key_ids.size()));
+    }
+    role.threshold = static_cast<std::size_t>(threshold);
+    return role;
+}
+
+}  // namespace
+
+bool is_valid_app_id(std::string_view id) noexcept {
+    // Reverse-DNS style identifiers: [A-Za-z0-9] plus '.', '-', '_', no leading
+    // dot, max 128. Used in filesystem paths, so nothing else is allowed.
+    if (id.empty() || id.size() > 128 || id.front() == '.' || id.front() == '-' || id.back() == '.') return false;
+    if (id.find("..") != std::string_view::npos) return false;
+    return std::ranges::all_of(id, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+               c == '_';
+    });
+}
+
+bool is_valid_channel(std::string_view channel) noexcept {
+    if (channel.empty() || channel.size() > 64) return false;
+    return std::ranges::all_of(channel, [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
+    });
+}
+
+bool is_hex_sha256(std::string_view s) noexcept {
+    return s.size() == 64 && std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+}
+
+Result<> check_not_expired(std::int64_t expires, std::int64_t now, std::string_view what) {
+    if (expires <= now) {
+        return fail(Errc::expired, std::format("{} expired at {}", what, platform::format_rfc3339(expires)));
+    }
+    return {};
+}
+
+std::string serialize_root(const Root& root) {
+    json keys = json::object();
+    for (const auto& [id, pk] : root.keys) keys[id] = {{"keytype", "ed25519"}, {"public", crypto::base64(pk)}};
+    auto role = [](const RoleKeys& r) { return json{{"keyids", r.key_ids}, {"threshold", r.threshold}}; };
+    const json j = {{"_type", "root"},
+                    {"spec_version", metadata_spec_version},
+                    {"version", root.version},
+                    {"expires", platform::format_rfc3339(root.expires)},
+                    {"app_id", root.app_id},
+                    {"keys", keys},
+                    {"roles", {{"root", role(root.root)}, {"release", role(root.release)}}}};
+    return j.dump(2) + "\n";
+}
+
+Result<Root> parse_root(std::string_view payload) {
+    DIST_ASSIGN(const json j, parse_object(payload, "root"));
+    DIST_TRY(check_type(j, "root", "root"));
+    Root r;
+    DIST_ASSIGN(r.version, uint(j, "version", "root"));
+    if (r.version == 0) return fail(Errc::corrupt, "root: version must be >= 1");
+    DIST_ASSIGN(r.expires, timestamp(j, "expires", "root"));
+    DIST_ASSIGN(r.app_id, str(j, "app_id", "root"));
+    if (!is_valid_app_id(r.app_id)) return fail(Errc::corrupt, "root: invalid app_id");
+    const auto keys = j.find("keys");
+    if (keys == j.end() || !keys->is_object() || keys->size() > 64) return fail(Errc::corrupt, "root: invalid keys");
+    for (const auto& [id, k] : keys->items()) {
+        if (!k.is_object()) return fail(Errc::corrupt, "root: invalid key entry");
+        DIST_ASSIGN(const std::string type, str(k, "keytype", "root key"));
+        if (type != "ed25519") return fail(Errc::unsupported, "root: unsupported key type " + type);
+        DIST_ASSIGN(const std::string b64, str(k, "public", "root key"));
+        DIST_ASSIGN(const crypto::PublicKey pk, parse_public_key_b64(b64));
+        if (crypto::key_id(pk) != id) return fail(Errc::corrupt, "root: key id does not match key material");
+        r.keys.emplace(id, pk);
+    }
+    const auto roles = j.find("roles");
+    if (roles == j.end() || !roles->is_object()) return fail(Errc::corrupt, "root: missing roles");
+    DIST_ASSIGN(r.root, parse_role(*roles, "root", r.keys));
+    DIST_ASSIGN(r.release, parse_role(*roles, "release", r.keys));
+    return r;
+}
+
+Result<Root> verify_initial_root(std::string_view envelope_json) {
+    DIST_ASSIGN(const Envelope env, parse_envelope(envelope_json, 1u << 20));
+    DIST_ASSIGN(Root root, parse_root(env.payload));
+    if (auto ok = verify_threshold(env, payload_type_root, root.keys, root.root.key_ids, root.root.threshold); !ok) {
+        return rethrow(ok.error(), "root metadata");
+    }
+    return root;
+}
+
+Result<Root> verify_next_root(const Root& trusted, std::string_view envelope_json) {
+    DIST_ASSIGN(const Envelope env, parse_envelope(envelope_json, 1u << 20));
+    DIST_ASSIGN(Root next, parse_root(env.payload));
+    if (next.version != trusted.version + 1) {
+        return fail(Errc::rollback_detected,
+                    std::format("root version {} does not follow trusted version {}", next.version, trusted.version));
+    }
+    if (next.app_id != trusted.app_id) return fail(Errc::untrusted, "root rotation changes app_id");
+    if (auto ok = verify_threshold(env, payload_type_root, trusted.keys, trusted.root.key_ids, trusted.root.threshold); !ok) {
+        return rethrow(ok.error(), std::format("root v{} (signatures by previous root keys)", next.version));
+    }
+    if (auto ok = verify_threshold(env, payload_type_root, next.keys, next.root.key_ids, next.root.threshold); !ok) {
+        return rethrow(ok.error(), std::format("root v{} (signatures by its own root keys)", next.version));
+    }
+    return next;
+}
+
+std::string serialize_release_index(const ReleaseIndex& index) {
+    json releases = json::array();
+    for (const auto& r : index.releases) {
+        json artifacts = json::array();
+        for (const auto& a : r.artifacts) {
+            json aj = {{"os", a.os},
+                       {"arch", a.arch},
+                       {"kind", a.kind == ArtifactKind::full ? "full" : "delta"},
+                       {"url", a.url},
+                       {"size", a.size},
+                       {"sha256", a.sha256}};
+            if (a.kind == ArtifactKind::delta) aj["from"] = a.from_version;
+            artifacts.push_back(std::move(aj));
+        }
+        json rj = {{"version", r.version.to_string()},
+                   {"mandatory", r.mandatory},
+                   {"published", platform::format_rfc3339(r.published)},
+                   {"artifacts", artifacts}};
+        if (!r.build.empty()) rj["build"] = r.build;
+        if (!r.notes.empty()) rj["notes"] = r.notes;
+        if (!r.notes_url.empty()) rj["notes_url"] = r.notes_url;
+        if (!r.min_app_version.empty()) rj["min_app_version"] = r.min_app_version;
+        if (!r.min_os_version.empty()) rj["min_os_version"] = r.min_os_version;
+        releases.push_back(std::move(rj));
+    }
+    const json j = {{"_type", "release"},
+                    {"spec_version", metadata_spec_version},
+                    {"version", index.version},
+                    {"expires", platform::format_rfc3339(index.expires)},
+                    {"published", platform::format_rfc3339(index.published)},
+                    {"app_id", index.app_id},
+                    {"channel", index.channel},
+                    {"releases", releases}};
+    return j.dump(2) + "\n";
+}
+
+Result<ReleaseIndex> parse_release_index(std::string_view payload) {
+    DIST_ASSIGN(const json j, parse_object(payload, "release index"));
+    DIST_TRY(check_type(j, "release", "release index"));
+    ReleaseIndex idx;
+    DIST_ASSIGN(idx.version, uint(j, "version", "release index"));
+    DIST_ASSIGN(idx.expires, timestamp(j, "expires", "release index"));
+    DIST_ASSIGN(idx.published, timestamp(j, "published", "release index", false));
+    DIST_ASSIGN(idx.app_id, str(j, "app_id", "release index"));
+    DIST_ASSIGN(idx.channel, str(j, "channel", "release index"));
+    if (!is_valid_app_id(idx.app_id) || !is_valid_channel(idx.channel)) {
+        return fail(Errc::corrupt, "release index: invalid app_id or channel");
+    }
+    const auto releases = j.find("releases");
+    if (releases == j.end() || !releases->is_array() || releases->size() > 10000) {
+        return fail(Errc::corrupt, "release index: invalid releases array");
+    }
+    std::set<std::string> seen_versions;
+    for (const auto& rj : *releases) {
+        if (!rj.is_object()) return fail(Errc::corrupt, "release index: invalid release");
+        Release r;
+        DIST_ASSIGN(const std::string vtext, str(rj, "version", "release"));
+        DIST_ASSIGN(r.version, Version::parse(vtext));
+        if (!seen_versions.insert(r.version.to_string()).second) {
+            return fail(Errc::corrupt, "release index: duplicate version " + vtext);
+        }
+        DIST_ASSIGN(r.build, str(rj, "build", "release", false));
+        DIST_ASSIGN(r.notes, str(rj, "notes", "release", false));
+        DIST_ASSIGN(r.notes_url, str(rj, "notes_url", "release", false));
+        DIST_ASSIGN(r.min_app_version, str(rj, "min_app_version", "release", false));
+        DIST_ASSIGN(r.min_os_version, str(rj, "min_os_version", "release", false));
+        DIST_ASSIGN(r.published, timestamp(rj, "published", "release", false));
+        if (const auto m = rj.find("mandatory"); m != rj.end()) {
+            if (!m->is_boolean()) return fail(Errc::corrupt, "release: mandatory must be boolean");
+            r.mandatory = m->get<bool>();
+        }
+        const auto arts = rj.find("artifacts");
+        if (arts == rj.end() || !arts->is_array() || arts->size() > 256) {
+            return fail(Errc::corrupt, "release: invalid artifacts");
+        }
+        for (const auto& aj : *arts) {
+            if (!aj.is_object()) return fail(Errc::corrupt, "release: invalid artifact");
+            Artifact a;
+            DIST_ASSIGN(a.os, str(aj, "os", "artifact"));
+            DIST_ASSIGN(a.arch, str(aj, "arch", "artifact"));
+            DIST_ASSIGN(const std::string kind, str(aj, "kind", "artifact"));
+            if (kind == "full") {
+                a.kind = ArtifactKind::full;
+            } else if (kind == "delta") {
+                a.kind = ArtifactKind::delta;
+                DIST_ASSIGN(a.from_version, str(aj, "from", "artifact"));
+            } else {
+                continue;  // unknown artifact kinds are ignored for forward compatibility
+            }
+            DIST_ASSIGN(a.url, str(aj, "url", "artifact"));
+            DIST_ASSIGN(a.size, uint(aj, "size", "artifact"));
+            DIST_ASSIGN(a.sha256, str(aj, "sha256", "artifact"));
+            if (!is_hex_sha256(a.sha256)) return fail(Errc::corrupt, "artifact: sha256 must be lowercase hex");
+            if (a.url.empty() || a.url.find_first_of("\r\n\t ") != std::string::npos) {
+                return fail(Errc::corrupt, "artifact: invalid url");
+            }
+            r.artifacts.push_back(std::move(a));
+        }
+        idx.releases.push_back(std::move(r));
+    }
+    std::ranges::sort(idx.releases, [](const Release& a, const Release& b) { return a.version > b.version; });
+    return idx;
+}
+
+Result<ReleaseIndex> verify_release_index(const Root& root, std::string_view envelope_json,
+                                          const ReleaseIndexExpectations& expect) {
+    DIST_ASSIGN(const Envelope env, parse_envelope(envelope_json, 16u << 20));
+    if (auto ok = verify_threshold(env, payload_type_release, root.keys, root.release.key_ids, root.release.threshold);
+        !ok) {
+        return rethrow(ok.error(), "release index");
+    }
+    DIST_ASSIGN(ReleaseIndex idx, parse_release_index(env.payload));
+    if (idx.app_id != expect.app_id) {
+        return fail(Errc::untrusted, std::format("release index is for '{}', expected '{}'", idx.app_id, expect.app_id));
+    }
+    if (idx.app_id != root.app_id) return fail(Errc::untrusted, "release index app_id differs from root");
+    if (idx.channel != expect.channel) {
+        return fail(Errc::untrusted, std::format("release index is for channel '{}', expected '{}'", idx.channel,
+                                                 expect.channel));
+    }
+    if (idx.version < expect.min_metadata_version) {
+        return fail(Errc::rollback_detected,
+                    std::format("release index version {} is older than previously seen {}", idx.version,
+                                expect.min_metadata_version));
+    }
+    DIST_TRY(check_not_expired(idx.expires, expect.now, "release index"));
+    return idx;
+}
+
+}  // namespace distributor::package
