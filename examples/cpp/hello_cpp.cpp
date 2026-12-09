@@ -1,0 +1,39 @@
+// SPDX-License-Identifier: MIT
+// Minimal C++ consumer of the header-only SDK wrapper (no Dart, no Flutter).
+// Works the same inside a Qt application: run check()/download() on a worker
+// thread (QThread / QtConcurrent) and call apply_and_restart() before quit().
+#include <distributor/distributor.hpp>
+
+#include <cstdio>
+
+int main(int argc, char** argv) {
+    distributor::sdk::Options options;
+    if (argc > 1) options.install_root = argv[1];
+    options.log = [](int, const std::string& m) { std::fprintf(stderr, "[distributor] %s\n", m.c_str()); };
+
+    auto [updater, error] = distributor::sdk::Updater::open(options);
+    if (error) {
+        std::fprintf(stderr, "not running from a Distributor installation: %s\n", error.message.c_str());
+        return error.code == DISTRIBUTOR_E_NOT_INSTALLED ? 0 : 1;
+    }
+    auto [info, info_error] = updater->info();
+    if (info_error) return 1;
+    std::printf("%s %s (%s/%s)\n", info.app_name.c_str(), info.version.c_str(), info.os.c_str(), info.arch.c_str());
+
+    auto [update, check_error] = updater->check();
+    if (check_error) {
+        std::fprintf(stderr, "check failed: %s\n", check_error.message.c_str());
+        return 1;
+    }
+    if (!update.available) {
+        std::puts("up to date");
+        return 0;
+    }
+    std::printf("update %s available\n", update.version.c_str());
+    if (auto e = updater->download([](std::uint64_t d, std::uint64_t t) { std::printf("%llu/%llu\n", (unsigned long long)d, (unsigned long long)t); })) {
+        std::fprintf(stderr, "download failed: %s\n", e.message.c_str());
+        return 1;
+    }
+    if (auto e = updater->apply_and_restart()) return 1;
+    return 0;  // exit now; the updater restarts the new version
+}
