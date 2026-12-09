@@ -1,0 +1,57 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "distributor",
+  "version": "0.1.0",
+  "description": "Independent C++26 application packaging, installation and secure self-update framework.",
+  "homepage": "https://github.com/vantu03/distributor",
+  "license": "MIT",
+  "dependencies": [
+    {
+      "name": "zstd",
+      "default-features": false
+    },
+    {
+      "name": "libsodium",
+      "default-features": false
+    },
+    {
+      "name": "nlohmann-json",
+      "default-features": false
+    },
+    {
+      "name": "curl",
+      "default-features": false,
+      "features": [
+        "mbedtls"
+      ],
+      "platform": "linux"
+    }
+  ],
+  "default-features": [
+    "cli",
+    "tests"
+  ],
+  "features": {
+    "cli": {
+      "description": "Native packaging CLI (distributor). Only the CLI parses YAML project files and writes gzip/deflate payloads.",
+      "dependencies": [
+        {
+          "name": "yaml-cpp",
+          "default-features": false
+        },
+        {
+          "name": "zlib"
+        }
+      ]
+    },
+    "tests": {
+      "description": "Native unit, ABI, security and end-to-end tests.",
+      "dependencies": [
+        {
+          "name": "catch2",
+          "default-features": false
+        }
+      ]
+    }
+  }
+}

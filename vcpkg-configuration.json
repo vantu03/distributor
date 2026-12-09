@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg-configuration.schema.json",
+  "default-registry": {
+    "kind": "git",
+    "repository": "https://github.com/microsoft/vcpkg.git",
+    "baseline": "0e54c56a29db185d784a3afeb864b8ca822c1866"
+  },
+  "overlay-ports": [
+    "./vcpkg/overlay-ports"
+  ],
+  "overlay-triplets": [
+    "./vcpkg/triplets"
+  ]
+}

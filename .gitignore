@@ -1,0 +1,9 @@
+build/
+dist/
+keys/*.key
+*.key
+.dart_tool/
+bindings/dart/pubspec.lock
+integrations/flutter/pubspec.lock
+.DS_Store
+compile_commands.json
