@@ -1,0 +1,43 @@
+{
+  "version": "0.1.0",
+  "abiVersion": 1,
+  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v0.1.0",
+  "targets": {
+    "linux-x64": {
+      "archive": "distributor-sdk-0.1.0-linux-x64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.so.1",
+      "archiveSha256": "",
+      "librarySha256": ""
+    },
+    "linux-arm64": {
+      "archive": "distributor-sdk-0.1.0-linux-arm64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.so.1",
+      "archiveSha256": "",
+      "librarySha256": ""
+    },
+    "macos-arm64": {
+      "archive": "distributor-sdk-0.1.0-macos-arm64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.1.dylib",
+      "archiveSha256": "",
+      "librarySha256": ""
+    },
+    "macos-x64": {
+      "archive": "distributor-sdk-0.1.0-macos-x64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.1.dylib",
+      "archiveSha256": "",
+      "librarySha256": ""
+    },
+    "windows-x64": {
+      "archive": "distributor-sdk-0.1.0-windows-x64.zip",
+      "libraryRelativePath": "bin/distributor.dll",
+      "archiveSha256": "",
+      "librarySha256": ""
+    },
+    "windows-arm64": {
+      "archive": "distributor-sdk-0.1.0-windows-arm64.zip",
+      "libraryRelativePath": "bin/distributor.dll",
+      "archiveSha256": "",
+      "librarySha256": ""
+    }
+  }
+}
