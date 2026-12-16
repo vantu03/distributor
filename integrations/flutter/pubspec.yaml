@@ -4,6 +4,7 @@ description: >-
   (Windows, macOS, Linux in-app updates & rollback; check-only on iOS, Android,
   Web).
 version: 1.0.4
+repository: https://github.com/vantu03/distributor
 
 topics:
   - auto-update

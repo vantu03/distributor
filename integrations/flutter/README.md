@@ -21,10 +21,15 @@ for Flutter.
   - **Offline / C++ dev overrides:** pass `library_path` (`DISTRIBUTOR_LIBRARY_PATH`),
     `sdk_dir` (`DISTRIBUTOR_SDK_DIR`), or `hooks.user_defines.distributor_flutter.local_build: true`
     (`DISTRIBUTOR_LOCAL_BUILD=1`) to use a local build without network access.
-- **Non-installer platforms (iOS, Android, Web, Store, deb/rpm):** Zero desktop
-  binaries are bundled. Version checks still detect new releases and return
-  `inAppInstallSupported == false` along with `latestVersion` and `downloadUrl`
-  / `storeUri` as plain data.
+- **Direct desktop in-app self-updates:** Windows installers (`-setup.exe`),
+  macOS `.app` bundles (installed via `.dmg`, `.pkg`, or `.zip`), and Linux
+  installs (`-setup`, `.deb`, `.rpm`, and `portable.tar.zst`) all support signed
+  `.distdelta` / `.distpkg` in-app updates with atomic replacement and 1-step
+  rollback.
+- **Non-installer platforms (iOS, Android, Web, Store, read-only mounts):** Zero
+  desktop binaries are bundled. Version checks still detect new releases and
+  return `inAppInstallSupported == false` along with `latestVersion` and
+  `downloadUrl` / `storeUri` as plain data.
 - **User data isolation:** `client.getUserPaths()` / `DistributorClient.getUserPathsForApp(appId)`
   resolve OS-standard data, config, and cache directories strictly outside the
   installation directory so updates never overwrite user databases/projects and
