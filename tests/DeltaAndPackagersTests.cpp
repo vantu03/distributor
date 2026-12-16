@@ -13,8 +13,10 @@
 #include "package/LinuxPackages.hpp"
 #include "package/Package.hpp"
 #include "package/PeResources.hpp"
+#include "platform/macos/DsStore.hpp"
 #if defined(__APPLE__)
 #include "platform/macos/PlatformApple.hpp"
+#include <sys/xattr.h>
 #endif
 #if defined(_WIN32)
 #include <windows.h>
@@ -588,6 +590,11 @@ TEST_CASE("macOS DMG drag-and-drop layout, non-relocatable PKG, and ditto ZIP", 
     CHECK(std::filesystem::is_directory(mnt / "MiniCut.app"));
     CHECK(std::filesystem::is_regular_file(mnt / "MiniCut.app" / "Contents" / "MacOS" / "MiniCut"));
     CHECK(std::filesystem::is_regular_file(mnt / ".VolumeIcon.icns"));
+    CHECK(std::filesystem::is_regular_file(mnt / ".DS_Store"));
+    std::array<unsigned char, 32> finder_info{};
+    const ssize_t fi_len = ::getxattr(mnt.c_str(), "com.apple.FinderInfo", finder_info.data(), finder_info.size(), 0, 0);
+    CHECK(fi_len == 32);
+    CHECK((finder_info[8] & 0x04u) != 0u);  // kHasCustomIcon on HFS+ volume root
     CHECK(std::filesystem::is_symlink(std::filesystem::symlink_status(mnt / "Applications")));
     CHECK(std::filesystem::read_symlink(mnt / "Applications") == std::filesystem::path("/Applications"));
 
@@ -616,3 +623,126 @@ TEST_CASE("macOS DMG drag-and-drop layout, non-relocatable PKG, and ditto ZIP", 
         std::filesystem::symlink_status(unzipped / "MiniCut.app" / "Contents" / "MacOS" / "readme-link")));
 }
 #endif
+
+TEST_CASE("macOS DMG .DS_Store writer places app on left and Applications on right in compact window", "[packagers]") {
+    auto read_u32be = [](const std::vector<std::byte>& buf, std::size_t off) -> std::uint32_t {
+        return (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 0])) << 24) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 1])) << 16) |
+               (static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 2])) << 8) |
+               static_cast<std::uint32_t>(std::to_integer<std::uint8_t>(buf[off + 3]));
+    };
+    auto read_u16be = [](const std::vector<std::byte>& buf, std::size_t off) -> std::uint16_t {
+        return static_cast<std::uint16_t>(
+            (static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(buf[off + 0])) << 8) |
+            static_cast<std::uint16_t>(std::to_integer<std::uint8_t>(buf[off + 1])));
+    };
+
+    for (const std::string app_name : {"MiniCut.app", "Alpha.app"}) {
+        platform::macos::DmgFinderLayout layout;
+        layout.app_bundle_name = app_name;
+        auto ds = platform::macos::build_dmg_ds_store(layout);
+        REQUIRE(ds);
+        REQUIRE(ds->size() == 10244);
+
+        // Alignment header + Bud1 magic + root B-tree block address.
+        CHECK(read_u32be(*ds, 0) == 1u);
+        CHECK(std::memcmp(ds->data() + 4, "Bud1", 4) == 0);
+        CHECK(read_u32be(*ds, 4 + 16) == 0x100Cu);
+
+        // DSDB superblock at file offset 4 + 0x40.
+        CHECK(read_u32be(*ds, 4 + 0x40 + 0) == 2u);     // root node = block 2
+        CHECK(read_u32be(*ds, 4 + 0x40 + 4) == 0u);     // levels = 0
+        CHECK(read_u32be(*ds, 4 + 0x40 + 8) == 6u);     // 6 records
+        CHECK(read_u32be(*ds, 4 + 0x40 + 12) == 1u);    // 1 node
+        CHECK(read_u32be(*ds, 4 + 0x40 + 16) == 4096u); // 4096-byte page
+
+        // Parse leaf node at file offset 4 + 0x1000 and verify ordering, bplist blobs, and Iloc coordinates.
+        std::size_t cur = 4 + 0x1000;
+        CHECK(read_u32be(*ds, cur) == 0u);
+        cur += 4;
+        const std::uint32_t count = read_u32be(*ds, cur);
+        cur += 4;
+        REQUIRE(count == 6u);
+
+        std::uint32_t app_x = 0, app_y = 0, apps_x = 0, apps_y = 0;
+        bool saw_bwsp = false, saw_icvp = false, saw_vstl = false, saw_vsrn = false;
+        std::string prev_sort_key;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::uint32_t u16_len = read_u32be(*ds, cur);
+            cur += 4;
+            std::string fname;
+            fname.reserve(u16_len);
+            for (std::uint32_t j = 0; j < u16_len; ++j) {
+                fname.push_back(static_cast<char>(read_u16be(*ds, cur)));
+                cur += 2;
+            }
+            const std::string code(reinterpret_cast<const char*>(ds->data() + cur), 4);
+            const std::string dtype(reinterpret_cast<const char*>(ds->data() + cur + 4), 4);
+            cur += 8;
+
+            std::string lower_name = fname;
+            for (char& ch : lower_name) {
+                if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + 32);
+            }
+            const std::string sort_key = lower_name + '\0' + code;
+            if (!prev_sort_key.empty()) CHECK(prev_sort_key < sort_key);
+            prev_sort_key = sort_key;
+
+            if (dtype == "blob") {
+                const std::uint32_t blen = read_u32be(*ds, cur);
+                cur += 4;
+                const std::string_view payload(reinterpret_cast<const char*>(ds->data() + cur), blen);
+                cur += blen;
+                if (fname == "." && code == "bwsp") {
+                    saw_bwsp = true;
+                    CHECK(payload.starts_with("bplist00"));
+                    CHECK(payload.find("{{260, 220}, {540, 320}}") != std::string_view::npos);
+                    CHECK(payload.find("SidebarWidth") != std::string_view::npos);
+                } else if (fname == "." && code == "icvp") {
+                    saw_icvp = true;
+                    CHECK(payload.starts_with("bplist00"));
+                    CHECK(payload.find("arrangeBy") != std::string_view::npos);
+                } else if (code == "Iloc") {
+                    REQUIRE(blen == 16u);
+                    const std::uint32_t x = read_u32be(*ds, cur - blen);
+                    const std::uint32_t y = read_u32be(*ds, cur - blen + 4);
+                    if (fname == app_name) {
+                        app_x = x;
+                        app_y = y;
+                    } else if (fname == "Applications") {
+                        apps_x = x;
+                        apps_y = y;
+                    }
+                }
+            } else if (dtype == "long") {
+                const std::uint32_t val = read_u32be(*ds, cur);
+                cur += 4;
+                if (fname == "." && code == "vSrn") {
+                    saw_vsrn = true;
+                    CHECK(val == 1u);
+                }
+            } else if (dtype == "type") {
+                const std::string_view val(reinterpret_cast<const char*>(ds->data() + cur), 4);
+                cur += 4;
+                if (fname == "." && code == "vstl") {
+                    saw_vstl = true;
+                    CHECK(val == "icnv");
+                }
+            } else {
+                FAIL("unexpected DS_Store dtype: " << dtype);
+            }
+        }
+        CHECK(saw_bwsp);
+        CHECK(saw_icvp);
+        CHECK(saw_vsrn);
+        CHECK(saw_vstl);
+        CHECK(app_x == 145u);
+        CHECK(app_y == 140u);
+        CHECK(apps_x == 395u);
+        CHECK(apps_y == 140u);
+        CHECK(app_x < apps_x);
+    }
+
+    platform::macos::DmgFinderLayout empty;
+    CHECK(!platform::macos::build_dmg_ds_store(empty));
+}

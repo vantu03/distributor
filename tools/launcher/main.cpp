@@ -39,6 +39,19 @@ void report(std::string_view message) {
     std::fprintf(stderr, "distributor-launcher: %.*s\n", static_cast<int>(message.size()), message.data());
 }
 
+void report_fatal(std::string_view message) {
+    report(message);
+#if defined(_WIN32)
+    const HANDLE h_err = ::GetStdHandle(STD_ERROR_HANDLE);
+    const bool has_console =
+        (h_err != nullptr && h_err != INVALID_HANDLE_VALUE && ::GetFileType(h_err) != FILE_TYPE_UNKNOWN);
+    if (!has_console) {
+        const std::wstring text = fs::from_utf8(message).wstring();
+        ::MessageBoxW(nullptr, text.c_str(), L"Application Launch Error", MB_OK | MB_ICONERROR);
+    }
+#endif
+}
+
 Result<core::LaunchDecision> decide(const core::Layout& layout, core::InstallState& state) {
     DIST_ASSIGN(auto lock, core::lock_state(layout));
     DIST_ASSIGN(state, core::load_state(layout));
@@ -63,7 +76,7 @@ process::SpawnOptions command_for(const core::Layout& layout, const core::Instal
 #if defined(_WIN32)
     auto pid = process::spawn(o);
     if (!pid) {
-        report(pid.error().describe());
+        report_fatal(pid.error().describe());
         std::exit(exit_launch_failed);
     }
     std::exit(0);
@@ -93,14 +106,14 @@ bool still_in_trial(const core::Layout& layout, std::string_view version) {
 int run_launcher(const std::vector<std::string>& args) {
     auto exe = process::current_executable();
     if (!exe) {
-        report(exe.error().describe());
+        report_fatal(exe.error().describe());
         return exit_launch_failed;
     }
     const core::Layout layout{exe->parent_path()};
     core::InstallState state;
     auto decision = decide(layout, state);
     if (!decision) {
-        report(decision.error().describe());
+        report_fatal(decision.error().describe());
         return exit_launch_failed;
     }
     if (decision->rolled_back) {

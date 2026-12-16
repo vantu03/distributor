@@ -7,7 +7,7 @@ endif()
 
 include(cmake/DistributorVcpkg.cmake)
 
-project(Distributor VERSION 1.0.3 LANGUAGES C CXX)
+project(Distributor VERSION 1.0.4 LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     message(FATAL_ERROR "In-source builds are disabled; use a preset (cmake --preset linux-x64-debug).")

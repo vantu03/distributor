@@ -960,34 +960,105 @@ Result<> cmd_package(Context& c) {
             }
         }
 
+        // Helper to copy effective_input into an isolated staging directory before
+        // mutating it (helper embedding, Linux icon copy, or OS code signing).
+        auto ensure_staged_copy = [&]() -> Result<> {
+            if (sign_cleanup.active || job.merge_universal) return {};
+            (void)fs::remove_all(sign_cleanup.dir);
+            const stdfs::path staged = (os == "macos" && effective_input.extension() == ".app")
+                                           ? (sign_cleanup.dir / effective_input.filename())
+                                           : sign_cleanup.dir;
+#if defined(__APPLE__)
+            if (os == "macos") {
+                DIST_TRY(platform::macos::ditto_copy(effective_input, staged));
+            } else {
+                DIST_TRY(copy_dir_tree(effective_input, staged));
+            }
+#else
+            DIST_TRY(copy_dir_tree(effective_input, staged));
+#endif
+            sign_cleanup.active = true;
+            effective_input = staged;
+            return {};
+        };
+
+        // Embed distributor-updater + distributor-root.json inside macOS .app bundles
+        // (Contents/Helpers/distributor-updater) and Linux packages so in-app self-update
+        // works out of the box for .dmg, .pkg, .zip, .deb, .rpm, and portable .tar.zst.
+        const bool do_sign = c.args.flag("sign") || c.args.flag("notarize");
+        bool embedded_macos_helper = false;
+        if (os == "macos") {
+            const stdfs::path app_check = find_app_bundle_in(effective_input);
+            if (app_check.extension() == ".app" &&
+                !stdfs::is_regular_file(app_check / "Contents" / "Helpers" / std::string(core::updater_basename), ec)) {
+                auto helper_stub = find_stub_for(c, core::updater_basename, os, arch);
+                if (helper_stub) {
+                    bool arch_ok = true;
+                    if (auto ui = package::inspect_macho(*helper_stub); ui && ui->is_macho()) {
+                        arch_ok = (arch == "universal") ? ui->is_universal_arm64_x64() : ui->has_arch(arch);
+                    }
+                    if (arch_ok) {
+                        DIST_TRY(ensure_staged_copy());
+                        const stdfs::path app_bundle = find_app_bundle_in(effective_input);
+                        const stdfs::path helpers_dir = app_bundle / "Contents" / "Helpers";
+                        const stdfs::path dst_helper = helpers_dir / std::string(core::updater_basename);
+                        DIST_TRY(fs::create_directories(helpers_dir));
+                        DIST_TRY(fs::copy_file(*helper_stub, dst_helper, false));
+                        DIST_TRY(fs::set_permissions(dst_helper, 0755));
+                        const stdfs::path res_dir = app_bundle / "Contents" / "Resources";
+                        if (stdfs::is_directory(res_dir, ec) &&
+                            !stdfs::exists(res_dir / "distributor-root.json", ec)) {
+                            DIST_TRY(fs::write_file_atomic(res_dir / "distributor-root.json", root_text));
+                        }
+                        embedded_macos_helper = true;
+                        c.detail("embedded macOS in-app updater helper at Contents/Helpers/distributor-updater");
+                    }
+                }
+            }
+        } else if (os == "linux" &&
+                   !stdfs::is_regular_file(effective_input / std::string(core::updater_basename), ec)) {
+            const bool allow_host_stub =
+                (os == platform::current_os() && arch == platform::current_arch()) ||
+                c.args.value("stubs").has_value() || c.args.value("stubs-" + arch).has_value() ||
+                c.args.value("updater").has_value();
+            if (allow_host_stub) {
+                if (auto helper_stub = find_stub_for(c, core::updater_basename, os, arch); helper_stub) {
+                    DIST_TRY(ensure_staged_copy());
+                    const stdfs::path dst_helper = effective_input / std::string(core::updater_basename);
+                    DIST_TRY(fs::copy_file(*helper_stub, dst_helper, false));
+                    DIST_TRY(fs::set_permissions(dst_helper, 0755));
+                    if (!stdfs::exists(effective_input / "distributor-root.json", ec)) {
+                        DIST_TRY(fs::write_file_atomic(effective_input / "distributor-root.json", root_text));
+                    }
+                    c.detail("embedded Linux in-app updater helper (distributor-updater)");
+                }
+            }
+        }
+
         // Pre-package OS code signing for app payloads (both single-arch and universal):
         // signs into an isolated staging copy so the user's build directory is never mutated.
-        const bool do_sign = c.args.flag("sign") || c.args.flag("notarize");
         if (do_sign && os == "macos") {
-            if (!job.merge_universal) {
-                (void)fs::remove_all(sign_cleanup.dir);
-                const stdfs::path staged = (effective_input.extension() == ".app")
-                                               ? (sign_cleanup.dir / effective_input.filename())
-                                               : sign_cleanup.dir;
-#if defined(__APPLE__)
-                DIST_TRY(platform::macos::ditto_copy(effective_input, staged));
-#else
-                DIST_TRY(copy_dir_tree(effective_input, staged));
-#endif
-                sign_cleanup.active = true;
-                effective_input = staged;
-            }
+            DIST_TRY(ensure_staged_copy());
             const stdfs::path app_bundle = find_app_bundle_in(effective_input);
             if (app_bundle.extension() == ".app") {
                 DIST_TRY(maybe_os_sign(app_bundle, c.args.flag("notarize")));
             } else {
                 DIST_TRY(maybe_os_sign(effective_input / fs::from_utf8(entry), false));
             }
+        } else if (!do_sign && embedded_macos_helper) {
+#if defined(__APPLE__)
+            // Preserve existing ad-hoc signature integrity after adding Contents/Helpers/distributor-updater.
+            const stdfs::path app_bundle = find_app_bundle_in(effective_input);
+            if (app_bundle.extension() == ".app" && stdfs::is_directory(app_bundle / "Contents" / "_CodeSignature", ec)) {
+                const stdfs::path dst_helper = app_bundle / "Contents" / "Helpers" / std::string(core::updater_basename);
+                (void)process::run({"/usr/bin/codesign", {"--force", "--sign", "-", dst_helper.string()}, {}, {}, false});
+                (void)process::run({"/usr/bin/codesign",
+                                    {"--force", "--sign", "-", "--preserve-metadata=entitlements", app_bundle.string()},
+                                    {}, {}, false});
+            }
+#endif
         } else if (do_sign && os == "windows") {
-            (void)fs::remove_all(sign_cleanup.dir);
-            DIST_TRY(copy_dir_tree(effective_input, sign_cleanup.dir));
-            sign_cleanup.active = true;
-            effective_input = sign_cleanup.dir;
+            DIST_TRY(ensure_staged_copy());
             std::vector<stdfs::path> pe_files;
             for (auto it = stdfs::recursive_directory_iterator(effective_input, ec);
                  !ec && it != stdfs::recursive_directory_iterator(); it.increment(ec)) {
@@ -1012,12 +1083,7 @@ Result<> cmd_package(Context& c) {
             const stdfs::path src_icon =
                 stdfs::is_regular_file(proj_icon, ec) ? proj_icon : (stdfs::is_regular_file(raw_icon, ec) ? raw_icon : stdfs::path{});
             if (!src_icon.empty()) {
-                if (!sign_cleanup.active) {
-                    (void)fs::remove_all(sign_cleanup.dir);
-                    DIST_TRY(copy_dir_tree(effective_input, sign_cleanup.dir));
-                    sign_cleanup.active = true;
-                    effective_input = sign_cleanup.dir;
-                }
+                DIST_TRY(ensure_staged_copy());
                 const stdfs::path rel = stdfs::path("share") / "icons" / src_icon.filename();
                 DIST_TRY(fs::create_directories((effective_input / rel).parent_path()));
                 DIST_TRY(fs::copy_file(src_icon, effective_input / rel, false));

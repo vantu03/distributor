@@ -38,6 +38,28 @@ Result<stdfs::path> programs_dir() {
     return p;
 }
 
+Result<stdfs::path> desktop_dir() {
+    PWSTR raw = nullptr;
+    if (FAILED(::SHGetKnownFolderPath(FOLDERID_Desktop, KF_FLAG_CREATE, nullptr, &raw))) {
+        return fail(Errc::not_found, "cannot resolve Desktop folder");
+    }
+    stdfs::path p(raw);
+    ::CoTaskMemFree(raw);
+    return p;
+}
+
+void remove_registry_shortcut(HKEY key, const wchar_t* value_name) {
+    wchar_t buf[32768];
+    DWORD type = 0;
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    if (::RegQueryValueExW(key, value_name, nullptr, &type, reinterpret_cast<BYTE*>(buf), &bytes) == ERROR_SUCCESS &&
+        type == REG_SZ) {
+        buf[bytes / sizeof(wchar_t)] = L'\0';
+        std::error_code ec;
+        stdfs::remove(stdfs::path(buf), ec);
+    }
+}
+
 Result<> create_shortcut(const stdfs::path& lnk_path, const DesktopEntry& e) {
     ComScope com;
     IShellLinkW* link = nullptr;
@@ -95,6 +117,14 @@ Result<> register_application(const DesktopEntry& e) {
     const stdfs::path lnk = menu / fs::from_utf8(e.name + ".lnk");
     DIST_TRY(create_shortcut(lnk, e));
 
+    // Also place a Desktop shortcut (best-effort) so users can immediately find
+    // and launch the installed app just like standard Windows installers.
+    stdfs::path desktop_lnk;
+    if (auto desk = desktop_dir(); desk) {
+        const stdfs::path cand = *desk / fs::from_utf8(e.name + ".lnk");
+        if (create_shortcut(cand, e).has_value()) desktop_lnk = cand;
+    }
+
     HKEY key = nullptr;
     const std::wstring subkey = arp_key_path(e.app_id);
     if (::RegCreateKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key, nullptr) !=
@@ -107,6 +137,7 @@ Result<> register_application(const DesktopEntry& e) {
     set_reg_sz(key, L"InstallLocation", e.launcher.parent_path().wstring());
     set_reg_sz(key, L"DisplayIcon", (e.icon.empty() ? e.launcher : e.icon).wstring() + L",0");
     set_reg_sz(key, L"DistributorShortcutPath", lnk.wstring());
+    if (!desktop_lnk.empty()) set_reg_sz(key, L"DistributorDesktopShortcutPath", desktop_lnk.wstring());
     const std::wstring root_arg = L"\"" + e.uninstaller.wstring() + L"\" uninstall --root \"" +
                                   e.launcher.parent_path().wstring() + L"\"";
     set_reg_sz(key, L"UninstallString", root_arg);
@@ -122,16 +153,8 @@ Result<> unregister_application(std::string_view app_id) {
     const std::wstring subkey = arp_key_path(app_id);
     HKEY key = nullptr;
     if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &key) == ERROR_SUCCESS) {
-        wchar_t buf[32768];
-        DWORD type = 0;
-        DWORD bytes = sizeof(buf) - sizeof(wchar_t);
-        if (::RegQueryValueExW(key, L"DistributorShortcutPath", nullptr, &type, reinterpret_cast<BYTE*>(buf),
-                               &bytes) == ERROR_SUCCESS &&
-            type == REG_SZ) {
-            buf[bytes / sizeof(wchar_t)] = L'\0';
-            std::error_code ec;
-            stdfs::remove(stdfs::path(buf), ec);
-        }
+        remove_registry_shortcut(key, L"DistributorShortcutPath");
+        remove_registry_shortcut(key, L"DistributorDesktopShortcutPath");
         ::RegCloseKey(key);
     }
     ::RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str());

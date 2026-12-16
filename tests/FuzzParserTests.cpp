@@ -85,7 +85,7 @@ TEST_CASE("untrusted parsers survive 2000 deterministic fuzz mutations without c
         std::string(64, 'd') + R"(","size":100,"signature":"AAAA","in_app_install":true}}})";
     const std::string seed_state = core::serialize_state(
         core::InstallState{"com.example.fuzz", "F", "stable", "linux", "x64", "app", "app", "", "distributor", "1.0.0",
-                           "1.0.0", std::nullopt, std::nullopt, {}, 0, 1, 0, 0, "", false, "", "", ""});
+                           "1.0.0", std::nullopt, std::nullopt, {}, 0, 1, 0, 0, "", false, "", "", "", ""});
     std::string seed_pe(512, '\0');
     seed_pe[0] = 'M';
     seed_pe[1] = 'Z';

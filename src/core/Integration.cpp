@@ -37,21 +37,36 @@ std::string sanitize_value(std::string_view v) {
     return out;
 }
 
-Result<stdfs::path> applications_dir() {
-    DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
-    return data / "applications";
-}
-
 }  // namespace
 
 Result<> register_application(const DesktopEntry& e) {
-    DIST_ASSIGN(const stdfs::path dir, applications_dir());
+    DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
+    const stdfs::path dir = data / "applications";
     DIST_TRY(fs::create_directories(dir));
+
+    std::string icon_value;
+    if (!e.icon.empty()) {
+        std::error_code iec;
+        const std::string ext = fs::to_utf8(e.icon.extension());
+        if (stdfs::is_regular_file(e.icon, iec) && (ext == ".svg" || ext == ".SVG" || ext == ".png" || ext == ".PNG")) {
+            const bool is_svg = (ext == ".svg" || ext == ".SVG");
+            const stdfs::path hicolor_dir =
+                data / "icons" / "hicolor" / (is_svg ? "scalable" : "256x256") / "apps";
+            if (fs::create_directories(hicolor_dir).has_value()) {
+                const stdfs::path dst = hicolor_dir / fs::from_utf8(e.app_id + (is_svg ? ".svg" : ".png"));
+                if (fs::copy_file(e.icon, dst, false).has_value()) {
+                    icon_value = e.app_id;
+                }
+            }
+        }
+        if (icon_value.empty()) icon_value = fs::to_utf8(e.icon);
+    }
+
     std::string content = "[Desktop Entry]\nType=Application\n";
     content += "Name=" + sanitize_value(e.name) + "\n";
     content += "Exec=" + quote_exec(fs::to_utf8(e.launcher)) + " %U\n";
     content += "TryExec=" + sanitize_value(fs::to_utf8(e.launcher)) + "\n";
-    if (!e.icon.empty()) content += "Icon=" + sanitize_value(fs::to_utf8(e.icon)) + "\n";
+    if (!icon_value.empty()) content += "Icon=" + sanitize_value(icon_value) + "\n";
     content += "Terminal=false\nCategories=Utility;\n";
     content += "StartupWMClass=" + sanitize_value(e.app_id) + "\n";
     content += "X-Distributor-AppId=" + sanitize_value(e.app_id) + "\n";
@@ -60,10 +75,15 @@ Result<> register_application(const DesktopEntry& e) {
 }
 
 Result<> unregister_application(std::string_view app_id) {
-    DIST_ASSIGN(const stdfs::path dir, applications_dir());
+    DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
+    const stdfs::path dir = data / "applications";
     std::error_code ec;
     stdfs::remove(dir / fs::from_utf8(std::string(app_id) + ".desktop"), ec);
-    if (ec) return fail_system(ec, "remove desktop entry");
+    std::error_code iec;
+    stdfs::remove(data / "icons" / "hicolor" / "scalable" / "apps" / fs::from_utf8(std::string(app_id) + ".svg"), iec);
+    iec.clear();
+    stdfs::remove(data / "icons" / "hicolor" / "256x256" / "apps" / fs::from_utf8(std::string(app_id) + ".png"), iec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return fail_system(ec, "remove desktop entry");
     return {};
 }
 

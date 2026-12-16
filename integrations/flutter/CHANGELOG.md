@@ -1,3 +1,35 @@
+## 1.0.4
+
+- **Updated native C ABI engine (`libdistributor` v1.0.4)** across all 6 desktop
+  targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`,
+  `windows-x64`, `windows-arm64`) pinned by SHA-256 in `DISTRIBUTOR_SDK.json`.
+- **Direct in-app self-update for macOS `.app` bundles & all Linux install formats:**
+  - macOS `.app` bundles installed via `.dmg`, `.pkg`, or `.zip` (in `/Applications`
+    or `~/Applications`) now auto-detect as self-updatable, patch directly via
+    signed `.distdelta` (with full `.distpkg` fallback), stage into per-user
+    `~/Library/Application Support/Distributor/Bundles/<app_id>`, swap atomically
+    via `renamex_np(RENAME_SWAP)` (with 1-step rollback backup and macOS admin
+    authorization fallback when needed), clear quarantine, and relaunch via `open`.
+    Read-only DMG mounts (`/Volumes/`) and Gatekeeper `AppTranslocation` paths
+    safely fall back to check-only mode.
+  - Linux portable `.tar.zst` directories and `.deb`/`.rpm` `/opt/<app_id>`
+    installs now auto-detect embedded `distributor-updater`, apply signed
+    `.distdelta`/`.distpkg` in place with atomic rollback (and `pkexec` elevation
+    for `/opt` while always relaunching as the normal user), and keep package
+    metadata in sync.
+  - `distributor package` automatically embeds `distributor-updater` +
+    `distributor-root.json` into macOS `.app/Contents/Helpers/` (preserving
+    ad-hoc/developer signatures & entitlements) and Linux packages.
+- **Polished native desktop installer, updater, and uninstaller UX:**
+  - Pure C++26 macOS `.DS_Store` generator (`DsStore.cpp`) producing a compact
+    540×320 toolbar-free HFS+ DMG Finder window (`<App>.app` on left →
+    `Applications` on right) with `kHasCustomIcon` properly applied to the HFS+
+    volume root.
+  - Native Windows `TaskDialogIndirect` and Linux `zenity`/`kdialog` progress,
+    already-installed (Repair / Open Folder / Cancel), uninstall confirmation,
+    and error dialogs, plus Windows Desktop shortcut creation, clean self-uninstall
+    cleanup, and automatic remnant recovery on reinstall.
+
 ## 1.0.3
 
 - **Updated native C ABI engine (`libdistributor` v1.0.3)** across all 6 desktop

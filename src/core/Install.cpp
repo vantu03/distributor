@@ -17,6 +17,81 @@ void log(const std::shared_ptr<Logger>& logger, LogLevel level, std::string_view
     if (logger) logger->log(level, message);
 }
 
+bool is_old_temp_file(std::string_view name) {
+    return name.size() > 5 && name.front() == '.' && (name.ends_with(".old") || name.ends_with(".tmp"));
+}
+
+void sweep_stale_old_files(const stdfs::path& dir) {
+    std::error_code ec;
+    for (auto it = stdfs::directory_iterator(dir, ec); !ec && it != stdfs::directory_iterator(); it.increment(ec)) {
+        if (!it->is_regular_file(ec)) continue;
+        const std::string name = fs::to_utf8(it->path().filename());
+        if (is_old_temp_file(name)) {
+            std::error_code rec;
+            stdfs::remove(it->path(), rec);
+        }
+    }
+}
+
+bool is_distributor_remnant(const stdfs::directory_entry& entry) {
+    std::error_code ec;
+    const std::string name = fs::to_utf8(entry.path().filename());
+    if (entry.is_regular_file(ec)) {
+        return is_old_temp_file(name) || name == executable_name(updater_basename);
+    }
+    if (entry.is_directory(ec) && name == ".distributor") {
+        // Only treat .distributor as a remnant when no state.json remains.
+        return !stdfs::exists(entry.path() / "state.json", ec);
+    }
+    return false;
+}
+
+#if defined(_WIN32)
+void schedule_windows_self_cleanup(const stdfs::path& updater_exe, const stdfs::path& root_dir) {
+    std::error_code ec;
+    const stdfs::path temp = stdfs::temp_directory_path(ec);
+    if (!ec && !temp.empty()) {
+        ::SetCurrentDirectoryW(temp.c_str());
+    }
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) return;
+    const std::wstring cmd_exe = std::wstring(sys_dir, n) + L"\\cmd.exe";
+
+    // Pass paths through environment variables + delayed expansion (/V:ON) so
+    // spaces or special characters in user profile paths are never parsed as
+    // cmd.exe metacharacters, and `rd /q` (without /s) only removes root when empty.
+    ::SetEnvironmentVariableW(L"DIST_CLEANUP_EXE", updater_exe.c_str());
+    ::SetEnvironmentVariableW(L"DIST_CLEANUP_ROOT", root_dir.c_str());
+
+    std::wstring cmdline =
+        L"\"" + cmd_exe +
+        L"\" /D /V:ON /C \"for /L %i in (1,1,20) do @("
+        L"del /f /q \"!DIST_CLEANUP_EXE!\" 2>nul & "
+        L"del /f /q \"!DIST_CLEANUP_ROOT!\\.*.old\" 2>nul & "
+        L"del /f /q \"!DIST_CLEANUP_ROOT!\\.*.tmp\" 2>nul & "
+        L"rd /q \"!DIST_CLEANUP_ROOT!\" 2>nul & "
+        L"if not exist \"!DIST_CLEANUP_ROOT!\" exit 0 & "
+        L"ping -n 2 127.0.0.1 >nul)\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    const BOOL ok = ::CreateProcessW(
+        cmd_exe.c_str(), cmdline.data(), nullptr, nullptr, FALSE,
+        CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, nullptr,
+        (!ec && !temp.empty()) ? temp.c_str() : nullptr, &si, &pi);
+    ::SetEnvironmentVariableW(L"DIST_CLEANUP_EXE", nullptr);
+    ::SetEnvironmentVariableW(L"DIST_CLEANUP_ROOT", nullptr);
+    if (ok) {
+        ::CloseHandle(pi.hThread);
+        ::CloseHandle(pi.hProcess);
+    }
+}
+#endif
+
 Result<> copy_prefix(const stdfs::path& from, const stdfs::path& to, std::uint64_t limit) {
     DIST_ASSIGN(fs::File in, fs::File::open(from, fs::File::Mode::read));
     DIST_ASSIGN(const std::uint64_t size, in.size());
@@ -70,7 +145,10 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
     log(o.logger, LogLevel::info, std::format("installing {} {} into {}", manifest.app_id, version, fs::to_utf8(layout.root)));
 
     // Existing installation: only an installation of the same application may
-    // be upgraded or repaired in place; anything else is refused.
+    // be upgraded or repaired in place; anything else is refused. Leftover
+    // Distributor remnants (e.g. Windows distributor-updater.exe or .*.old
+    // files after an uninstall) are cleaned up automatically so reinstalling
+    // never fails with already_exists.
     std::optional<InstallState> existing;
     std::error_code ec;
     if (stdfs::exists(layout.root, ec)) {
@@ -80,8 +158,27 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
                 return fail(Errc::already_exists, "directory contains a different application: " + st->app_id);
             }
             existing = std::move(*st);
+            sweep_stale_old_files(layout.root);
         } else if (!stdfs::is_empty(layout.root, ec)) {
-            return fail(Errc::already_exists, "install directory is not empty: " + fs::to_utf8(layout.root));
+            bool all_remnants = true;
+            std::vector<stdfs::path> remnants;
+            for (auto it = stdfs::directory_iterator(layout.root, ec); !ec && it != stdfs::directory_iterator();
+                 it.increment(ec)) {
+                if (!is_distributor_remnant(*it)) {
+                    all_remnants = false;
+                    break;
+                }
+                remnants.push_back(it->path());
+            }
+            if (!all_remnants) {
+                return fail(Errc::already_exists, "install directory is not empty: " + fs::to_utf8(layout.root));
+            }
+            log(o.logger, LogLevel::info,
+                "cleaning up leftover files from a previous installation in " + fs::to_utf8(layout.root));
+            for (const auto& p : remnants) {
+                std::error_code rec;
+                stdfs::remove_all(p, rec);
+            }
         }
     }
 
@@ -260,14 +357,18 @@ Result<> uninstall(const UninstallOptions& o) {
     lock = {};
     update_lock = fs::FileLock{};
     (void)fs::remove_all(o.layout.state_dir());
+    sweep_stale_old_files(o.layout.root);
     // When running from inside <root>, updater.exe cannot delete itself while
-    // executing; try immediate removal first and schedule deletion on reboot
-    // as a fallback so no leftover directory remains.
-    if (!stdfs::remove(o.layout.updater(), ec)) {
-        ::MoveFileExW(o.layout.updater().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
-    }
-    if (!stdfs::remove(o.layout.root, ec)) {
-        ::MoveFileExW(o.layout.root.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    // executing. Try immediate removal first; if files remain locked, spawn a
+    // detached hidden per-user cleanup helper (requires no admin elevation,
+    // unlike MOVEFILE_DELAY_UNTIL_REBOOT) so <root> disappears cleanly right
+    // after this process exits.
+    stdfs::remove(o.layout.updater(), ec);
+    ec.clear();
+    stdfs::remove(o.layout.root, ec);
+    ec.clear();
+    if (stdfs::exists(o.layout.updater(), ec) || stdfs::exists(o.layout.root, ec)) {
+        schedule_windows_self_cleanup(o.layout.updater(), o.layout.root);
     }
 #endif
     return {};

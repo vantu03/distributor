@@ -10,6 +10,10 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#if defined(__APPLE__) || defined(__linux__)
+#include <sys/statvfs.h>
+#include <unistd.h>
+#endif
 
 namespace distributor::core {
 
@@ -35,6 +39,80 @@ bool platform_supports_self_update() noexcept {
     return false;
 #endif
 }
+
+#if defined(__APPLE__) || defined(__linux__)
+bool is_read_only_filesystem(const stdfs::path& p) noexcept {
+    struct statvfs sv{};
+    if (::statvfs(p.c_str(), &sv) != 0) return false;
+    return (sv.f_flag & ST_RDONLY) != 0;
+}
+
+bool is_executable_file(const stdfs::path& p) noexcept {
+    std::error_code ec;
+    return stdfs::is_regular_file(p, ec) && ::access(p.c_str(), X_OK) == 0;
+}
+
+std::optional<stdfs::path> find_bundled_updater_for_target(const stdfs::path& target) {
+    if (auto env_up = platform::env("DISTRIBUTOR_UPDATER_PATH"); env_up && !env_up->empty()) {
+        const stdfs::path p = fs::from_utf8(*env_up);
+        if (is_executable_file(p)) return p;
+    }
+#if defined(__APPLE__)
+    if (target.extension() == ".app") {
+        for (const auto& cand : {target / "Contents" / "Helpers" / std::string(updater_basename),
+                                 target / "Contents" / "MacOS" / std::string(updater_basename)}) {
+            if (is_executable_file(cand)) return cand;
+        }
+    }
+#endif
+    const stdfs::path direct = target / std::string(updater_basename);
+    if (is_executable_file(direct)) return direct;
+    return std::nullopt;
+}
+
+std::optional<stdfs::path> find_bundled_root_for_target(const stdfs::path& target) {
+    std::error_code ec;
+#if defined(__APPLE__)
+    if (target.extension() == ".app") {
+        const stdfs::path p = target / "Contents" / "Resources" / "distributor-root.json";
+        if (stdfs::is_regular_file(p, ec)) return p;
+    }
+#endif
+    for (const auto& cand : {target / "distributor-root.json", target / "trust" / "root.json"}) {
+        if (stdfs::is_regular_file(cand, ec)) return cand;
+    }
+    return std::nullopt;
+}
+#endif
+
+#if defined(__APPLE__)
+std::optional<stdfs::path> find_enclosing_app_bundle(const stdfs::path& exe) {
+    std::error_code ec;
+    stdfs::path p = stdfs::weakly_canonical(exe, ec);
+    if (ec) p = exe;
+    for (int depth = 0; depth < 16 && !p.empty(); ++depth) {
+        if (p.extension() == ".app" && stdfs::is_regular_file(p / "Contents" / "Info.plist", ec)) {
+            return p;
+        }
+        const auto parent = p.parent_path();
+        if (parent == p) break;
+        p = parent;
+    }
+    return std::nullopt;
+}
+
+std::string plist_xml_string(std::string_view xml, std::string_view key) {
+    const std::string needle = std::format("<key>{}</key>", key);
+    const auto kp = xml.find(needle);
+    if (kp == std::string_view::npos) return {};
+    const auto s1 = xml.find("<string>", kp + needle.size());
+    const auto next_key = xml.find("<key>", kp + needle.size());
+    if (s1 == std::string_view::npos || (next_key != std::string_view::npos && s1 > next_key)) return {};
+    const auto s2 = xml.find("</string>", s1 + 8);
+    if (s2 == std::string_view::npos) return {};
+    return std::string(xml.substr(s1 + 8, s2 - (s1 + 8)));
+}
+#endif
 
 }  // namespace
 
@@ -70,16 +148,192 @@ Result<std::unique_ptr<UpdateClient>> UpdateClient::open(const ClientOptions& op
         }
     }
 
+    std::optional<Error> explicit_root_err;
     if (have_root) {
         auto state = load_state(layout);
         if (state) {
-            return std::unique_ptr<UpdateClient>(new UpdateClient(std::move(layout), options, false, std::nullopt));
+            std::optional<stdfs::path> helper;
+            std::optional<stdfs::path> bundled_root;
+#if defined(__APPLE__) || defined(__linux__)
+            if (!state->target_path.empty()) {
+                const stdfs::path tp = fs::from_utf8(state->target_path);
+                helper = find_bundled_updater_for_target(tp);
+                bundled_root = find_bundled_root_for_target(tp);
+            }
+#endif
+            return std::unique_ptr<UpdateClient>(new UpdateClient(std::move(layout), options, false, std::nullopt,
+                                                                  std::move(helper), std::move(bundled_root)));
         }
-        // Only fall through to check-only mode if caller explicitly provided current_version.
-        if (!options.current_version) {
+        // Only fall through if caller provided current_version or we can discover an in-place bundle below.
+        if (!options.current_version && !options.install_root) {
             return std::unexpected(state.error());
         }
+        explicit_root_err = std::move(state.error());
     }
+
+#if defined(__APPLE__)
+    // Auto-detect standard macOS .app bundle installations (e.g. dragged from .dmg
+    // to /Applications or ~/Applications, or installed via .pkg/.zip) so updates
+    // download, verify, atomically swap via renamex_np, and relaunch right in-app.
+    if (platform_supports_self_update()) {
+        std::optional<stdfs::path> exe;
+        if (auto env_exe = platform::env("DISTRIBUTOR_EXECUTABLE_PATH"); env_exe && !env_exe->empty()) {
+            exe = fs::from_utf8(*env_exe);
+        } else if (auto cur = process::current_executable()) {
+            exe = *cur;
+        }
+        if (exe) {
+            if (auto bundle = find_enclosing_app_bundle(*exe)) {
+                const std::string bundle_utf8 = fs::to_utf8(*bundle);
+                const stdfs::path parent = bundle->parent_path();
+                const bool blocked_location = bundle_utf8.starts_with("/Volumes/") ||
+                                              bundle_utf8.find("/AppTranslocation/") != std::string::npos;
+                const bool parent_writable = !parent.empty() && ::access(parent.c_str(), W_OK) == 0;
+                const bool can_elevate_applications =
+                    !parent_writable && fs::to_utf8(parent) == "/Applications" && is_executable_file("/usr/bin/osascript");
+                auto helper = find_bundled_updater_for_target(*bundle);
+                auto bundled_root = find_bundled_root_for_target(*bundle);
+                const bool have_trust =
+                    options.trusted_root_metadata.has_value() || options.trusted_public_key_b64.has_value() ||
+                    bundled_root.has_value();
+
+                if (!blocked_location && !is_read_only_filesystem(parent) &&
+                    (parent_writable || can_elevate_applications) && helper && have_trust) {
+                    std::string plist_xml;
+                    if (auto raw = fs::read_file(*bundle / "Contents" / "Info.plist", 1u << 20)) {
+                        plist_xml = std::move(*raw);
+                    }
+                    std::string app_id = options.app_id.value_or("");
+                    if (app_id.empty()) app_id = plist_xml_string(plist_xml, "CFBundleIdentifier");
+                    std::string app_name = plist_xml_string(plist_xml, "CFBundleDisplayName");
+                    if (app_name.empty()) app_name = plist_xml_string(plist_xml, "CFBundleName");
+                    if (app_name.empty()) app_name = fs::to_utf8(bundle->stem());
+                    std::string cur_ver_str = options.current_version.value_or("");
+                    if (cur_ver_str.empty()) cur_ver_str = plist_xml_string(plist_xml, "CFBundleShortVersionString");
+
+                    const auto parsed_ver = Version::parse(cur_ver_str);
+                    if (package::is_valid_app_id(app_id) && parsed_ver) {
+                        Result<stdfs::path> state_root =
+                            options.install_root ? Result<stdfs::path>(*options.install_root)
+                                                 : default_bundle_state_root(app_id);
+                        if (state_root) {
+                            Layout bl{*state_root};
+                            if (fs::create_directories(bl.state_dir()) && fs::create_directories(bl.versions_dir()) &&
+                                fs::create_directories(bl.cache_dir())) {
+                                InstallState st;
+                                if (auto prev = load_state(bl); prev && prev->app_id == app_id) {
+                                    st = std::move(*prev);
+                                }
+                                st.app_id = app_id;
+                                st.app_name = app_name;
+                                st.channel = options.channel.value_or(st.channel.empty() ? "stable" : st.channel);
+                                st.os = "macos";
+                                st.arch = options.arch.value_or(std::string(platform::current_arch()));
+                                st.launcher = fs::to_utf8(bundle->stem());
+                                std::error_code rec;
+                                stdfs::path canon_exe = stdfs::weakly_canonical(*exe, rec);
+                                if (rec) canon_exe = *exe;
+                                stdfs::path canon_parent = stdfs::weakly_canonical(parent, rec);
+                                if (rec) canon_parent = parent;
+                                st.entry = fs::to_utf8(canon_exe.lexically_relative(canon_parent));
+                                if (options.source_url) st.source_url = *options.source_url;
+                                st.install_kind = "distributor";
+                                st.target_path = bundle_utf8;
+                                st.current = parsed_ver->to_string();
+                                if (st.last_known_good.empty()) st.last_known_good = st.current;
+                                if (st.pending && *st.pending == st.current) st.pending.reset();
+                                if (st.installed_at == 0) st.installed_at = platform::unix_now();
+                                if (auto lk = lock_state(bl); lk && save_state(bl, st)) {
+                                    return std::unique_ptr<UpdateClient>(
+                                        new UpdateClient(std::move(bl), options, false, std::nullopt,
+                                                         std::move(helper), std::move(bundled_root)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#elif defined(__linux__)
+    // Auto-detect Linux in-place installations (portable tar.zst directory or
+    // .deb/.rpm /opt/<app_id> directory) when a bundled distributor-updater helper
+    // sits alongside the executable, enabling direct in-app self-update (using
+    // atomic user-level swap when writable, or pkexec elevation for /opt/<app_id>).
+    if (platform_supports_self_update()) {
+        std::optional<stdfs::path> exe;
+        if (auto env_exe = platform::env("DISTRIBUTOR_EXECUTABLE_PATH"); env_exe && !env_exe->empty()) {
+            exe = fs::from_utf8(*env_exe);
+        } else if (auto cur = process::current_executable()) {
+            exe = *cur;
+        }
+        if (exe) {
+            std::error_code ec;
+            stdfs::path canon_exe = stdfs::weakly_canonical(*exe, ec);
+            if (ec) canon_exe = *exe;
+            const stdfs::path app_dir = canon_exe.parent_path();
+            const stdfs::path parent = app_dir.parent_path();
+            auto helper = find_bundled_updater_for_target(app_dir);
+            auto bundled_root = find_bundled_root_for_target(app_dir);
+            const bool have_trust =
+                options.trusted_root_metadata.has_value() || options.trusted_public_key_b64.has_value() ||
+                bundled_root.has_value();
+            const bool dir_writable = !app_dir.empty() && !parent.empty() &&
+                                      ::access(app_dir.c_str(), W_OK) == 0 && ::access(parent.c_str(), W_OK) == 0;
+            const bool has_gui_session =
+                platform::env("DISPLAY").has_value() || platform::env("WAYLAND_DISPLAY").has_value();
+            const bool can_pkexec =
+                !dir_writable && has_gui_session && is_executable_file("/usr/bin/pkexec");
+
+            if (helper && have_trust && !is_read_only_filesystem(app_dir) && (dir_writable || can_pkexec)) {
+                // Read optional package-manager state (<app_dir>/state/install.json) if present.
+                std::optional<InstallState> pkg_state;
+                if (auto ps = load_state(Layout{app_dir}); ps) pkg_state = std::move(*ps);
+
+                std::string app_id = options.app_id.value_or(pkg_state ? pkg_state->app_id : "");
+                std::string app_name = pkg_state && !pkg_state->app_name.empty() ? pkg_state->app_name : app_id;
+                std::string cur_ver_str = options.current_version.value_or(pkg_state ? pkg_state->current : "");
+                const auto parsed_ver = Version::parse(cur_ver_str);
+
+                if (package::is_valid_app_id(app_id) && parsed_ver) {
+                    Result<stdfs::path> state_root =
+                        options.install_root ? Result<stdfs::path>(*options.install_root)
+                                             : default_bundle_state_root(app_id);
+                    if (state_root) {
+                        Layout bl{*state_root};
+                        if (fs::create_directories(bl.state_dir()) && fs::create_directories(bl.versions_dir()) &&
+                            fs::create_directories(bl.cache_dir())) {
+                            InstallState st;
+                            if (auto prev = load_state(bl); prev && prev->app_id == app_id) {
+                                st = std::move(*prev);
+                            }
+                            st.app_id = app_id;
+                            st.app_name = app_name;
+                            st.channel = options.channel.value_or(st.channel.empty() ? "stable" : st.channel);
+                            st.os = "linux";
+                            st.arch = options.arch.value_or(
+                                pkg_state && !pkg_state->arch.empty() ? pkg_state->arch : std::string(platform::current_arch()));
+                            st.launcher = fs::to_utf8(canon_exe.stem());
+                            st.entry = fs::to_utf8(canon_exe.filename());
+                            if (options.source_url) st.source_url = *options.source_url;
+                            st.install_kind = "distributor";
+                            st.target_path = fs::to_utf8(app_dir);
+                            st.current = parsed_ver->to_string();
+                            if (st.last_known_good.empty()) st.last_known_good = st.current;
+                            if (st.pending && *st.pending == st.current) st.pending.reset();
+                            if (st.installed_at == 0) st.installed_at = platform::unix_now();
+                            if (auto lk = lock_state(bl); lk && save_state(bl, st)) {
+                                return std::unique_ptr<UpdateClient>(
+                                    new UpdateClient(std::move(bl), options, false, std::nullopt,
+                                                     std::move(helper), std::move(bundled_root)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     if (options.current_version) {
         DIST_ASSIGN(const Version ver, Version::parse(*options.current_version));
@@ -100,6 +354,7 @@ Result<std::unique_ptr<UpdateClient>> UpdateClient::open(const ClientOptions& op
         return std::unique_ptr<UpdateClient>(new UpdateClient(Layout{}, options, true, std::move(synthetic)));
     }
 
+    if (explicit_root_err) return std::unexpected(*explicit_root_err);
     return fail(Errc::not_installed, "no Distributor installation found (pass install_root or current_version)");
 }
 
@@ -137,7 +392,7 @@ Result<InstallInfo> UpdateClient::info() const {
     i.channel = channel(s);
     i.os = s.os;
     i.arch = s.arch;
-    i.root = layout_.root;
+    i.root = s.target_path.empty() ? layout_.root : fs::from_utf8(s.target_path);
     i.source_url = source_url(s);
     i.pending = s.pending;
     i.in_trial = !check_only_ && s.trial && s.trial->version == s.current;
@@ -156,15 +411,47 @@ Result<InstallInfo> UpdateClient::info() const {
     return i;
 }
 
+Result<package::Root> UpdateClient::resolve_trust_root(const InstallState& s) const {
+    std::error_code ec;
+    if (!layout_.root.empty() && stdfs::is_regular_file(layout_.root_metadata(), ec)) {
+        DIST_ASSIGN(const std::string root_text, fs::read_file(layout_.root_metadata(), 1u << 20));
+        return package::verify_initial_root(root_text);
+    }
+    if (options_.trusted_root_metadata && !options_.trusted_root_metadata->empty()) {
+        return package::verify_initial_root(*options_.trusted_root_metadata);
+    }
+    if (bundled_root_json_ && stdfs::is_regular_file(*bundled_root_json_, ec)) {
+        DIST_ASSIGN(const std::string root_text, fs::read_file(*bundled_root_json_, 1u << 20));
+        return package::verify_initial_root(root_text);
+    }
+    if (options_.trusted_public_key_b64 && !options_.trusted_public_key_b64->empty()) {
+        DIST_ASSIGN(const auto pk, package::parse_public_key_b64(*options_.trusted_public_key_b64));
+        const std::string kid = crypto::key_id(pk);
+        package::Root synthetic;
+        synthetic.version = 1;
+        synthetic.expires = platform::unix_now() + 86400;
+        synthetic.app_id = s.app_id;
+        synthetic.keys.emplace(kid, pk);
+        synthetic.root = {{kid}, 1};
+        synthetic.release = {{kid}, 1};
+        return synthetic;
+    }
+    return fail(Errc::untrusted, "no trusted root metadata or Ed25519 public key configured");
+}
+
 Result<package::Root> UpdateClient::refresh_root(const CancelToken& cancel, const std::string& base,
                                                  const std::vector<std::pair<std::string, std::string>>& headers,
                                                  bool allow_insecure_http) {
     std::string trusted_text;
-    if (check_only_) {
-        if (!options_.trusted_root_metadata) return fail(Errc::not_found, "no trusted root metadata configured");
-        trusted_text = *options_.trusted_root_metadata;
-    } else {
+    std::error_code ec;
+    if (!check_only_ && !layout_.root.empty() && stdfs::is_regular_file(layout_.root_metadata(), ec)) {
         DIST_ASSIGN(trusted_text, fs::read_file(layout_.root_metadata(), 1u << 20));
+    } else if (options_.trusted_root_metadata && !options_.trusted_root_metadata->empty()) {
+        trusted_text = *options_.trusted_root_metadata;
+    } else if (bundled_root_json_ && stdfs::is_regular_file(*bundled_root_json_, ec)) {
+        DIST_ASSIGN(trusted_text, fs::read_file(*bundled_root_json_, 1u << 20));
+    } else {
+        return fail(Errc::not_found, "no trusted root metadata configured");
     }
     DIST_ASSIGN(package::Root root, package::verify_initial_root(trusted_text));
     if (!is_direct_manifest_url(base) && !check_only_) {
@@ -487,8 +774,7 @@ Result<UpdateInfo> UpdateClient::evaluate_remote_release(const RemoteReleaseInpu
             DIST_ASSIGN(const auto pk, package::parse_public_key_b64(*options_.trusted_public_key_b64));
             DIST_TRY(package::verify_server_manifest_platform_with_key(sm, plat_key, p, pk));
         } else if (!check_only_) {
-            DIST_ASSIGN(const std::string root_text, fs::read_file(layout_.root_metadata(), 1u << 20));
-            DIST_ASSIGN(const package::Root root, package::verify_initial_root(root_text));
+            DIST_ASSIGN(const package::Root root, resolve_trust_root(s));
             DIST_TRY(package::verify_server_manifest_platform(sm, plat_key, p, root));
         } else if (options_.trusted_root_metadata) {
             DIST_ASSIGN(const package::Root root, package::verify_initial_root(*options_.trusted_root_metadata));
@@ -571,8 +857,7 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
 
     DIST_TRY(fs::create_directories(layout_.cache_dir()));
     DIST_TRY(fs::create_directories(layout_.versions_dir()));
-    DIST_ASSIGN(const std::string root_text, fs::read_file(layout_.root_metadata(), 1u << 20));
-    DIST_ASSIGN(const package::Root root, package::verify_initial_root(root_text));
+    DIST_ASSIGN(const package::Root root, resolve_trust_root(s));
     const stdfs::path staging = fs::temp_sibling(layout_.version_dir(v), "staging");
     const std::string target_arch = update.artifact.arch.empty() ? s.arch : update.artifact.arch;
     if (!platform::is_arch_compatible(s.os, target_arch, platform::current_arch())) {
@@ -612,8 +897,18 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
         auto dr = download_and_verify(*update.delta_artifact, "delta.distdelta", verified_delta);
         if (dr) {
             log(LogLevel::info, std::format("applying delta {} -> {}", s.current, v));
-            auto applied = package::apply_delta(verified_delta, layout_.version_dir(s.current), staging, root, expect,
-                                                s.current, nullptr, cancel);
+            const stdfs::path delta_source = [&]() -> stdfs::path {
+                if (!s.target_path.empty()) {
+                    const stdfs::path tp = fs::from_utf8(s.target_path);
+#if defined(__APPLE__)
+                    if (tp.extension() == ".app") return tp.parent_path();
+#endif
+                    return tp;
+                }
+                return layout_.version_dir(s.current);
+            }();
+            auto applied = package::apply_delta(verified_delta, delta_source, staging, root, expect, s.current,
+                                                nullptr, cancel);
             (void)fs::remove_all(verified_delta);
             if (applied) {
                 staged_manifest = std::move(*applied);
@@ -677,11 +972,33 @@ Result<> UpdateClient::apply(const ApplyOptions& options) {
     }
     if (!s.pending) return fail(Errc::state, "no staged update; call download first");
     std::error_code ec;
-    if (!stdfs::is_regular_file(layout_.updater(), ec)) {
-        return fail(Errc::not_found, "updater executable is missing: " + fs::to_utf8(layout_.updater()));
+    stdfs::path updater_exe = layout_.updater();
+    if (!s.target_path.empty()) {
+        stdfs::path src_helper;
+        if (bundled_updater_ && stdfs::is_regular_file(*bundled_updater_, ec)) {
+            src_helper = *bundled_updater_;
+        }
+#if defined(__APPLE__) || defined(__linux__)
+        if (src_helper.empty()) {
+            if (auto found = find_bundled_updater_for_target(fs::from_utf8(s.target_path))) {
+                src_helper = *found;
+            }
+        }
+#endif
+        if (src_helper.empty()) {
+            return fail(Errc::not_found, "bundled updater helper is missing for in-place update");
+        }
+        // Copy helper out of target_path before spawning so target_path can be
+        // replaced atomically without executing from inside the replaced tree.
+        DIST_TRY(fs::create_directories(layout_.cache_dir()));
+        updater_exe = layout_.cache_dir() / executable_name(updater_basename);
+        DIST_TRY(fs::copy_file(src_helper, updater_exe, true));
+        DIST_TRY(fs::set_permissions(updater_exe, 0755));
+    } else if (!stdfs::is_regular_file(updater_exe, ec)) {
+        return fail(Errc::not_found, "updater executable is missing: " + fs::to_utf8(updater_exe));
     }
     process::SpawnOptions spawn;
-    spawn.executable = layout_.updater();
+    spawn.executable = updater_exe;
     spawn.detached = true;
     spawn.args = {"apply",
                   "--root",
@@ -690,6 +1007,10 @@ Result<> UpdateClient::apply(const ApplyOptions& options) {
                   std::to_string(process::current_pid()),
                   "--timeout",
                   std::to_string(options.exit_timeout.count())};
+    if (!s.target_path.empty()) {
+        spawn.args.emplace_back("--target");
+        spawn.args.emplace_back(s.target_path);
+    }
     if (options.restart) spawn.args.emplace_back("--restart");
     if (!options.restart_args.empty()) {
         spawn.args.emplace_back("--");
@@ -708,6 +1029,10 @@ Result<> UpdateClient::uninstall(const UninstallCallOptions& options) {
     if (s.install_kind != "distributor") {
         return fail(Errc::unsupported,
                     "in-app uninstall is not supported for externally managed installation (" + s.install_kind + ")");
+    }
+    if (!s.target_path.empty()) {
+        return fail(Errc::unsupported,
+                    "in-app uninstall is not supported for bundle/package installations; remove the app via your OS");
     }
     std::error_code ec;
     if (!stdfs::is_regular_file(layout_.updater(), ec)) {

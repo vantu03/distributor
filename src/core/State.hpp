@@ -66,6 +66,14 @@ struct Layout {
 //   Windows: %LOCALAPPDATA%\Programs\<id>
 [[nodiscard]] Result<stdfs::path> default_install_root(std::string_view app_id);
 
+// Per-user staging/state directory for in-place bundle/directory self-updates
+// (macOS .app bundles in /Applications or ~/Applications; Linux portable or
+// /opt/<id> installs) so staging, caches, and backups never pollute the target:
+//   Linux:   $XDG_DATA_HOME/distributor/bundles/<id>
+//   macOS:   ~/Library/Application Support/Distributor/Bundles/<id>
+//   Windows: %LOCALAPPDATA%\Programs\DistributorBundles\<id>
+[[nodiscard]] Result<stdfs::path> default_bundle_state_root(std::string_view app_id);
+
 // Per-user application data, configuration and cache directories.
 // Guaranteed disjoint from default_install_root(app_id) on every OS so updates
 // never overwrite user data and uninstall preserves it by default.
@@ -114,6 +122,10 @@ struct InstallState {
     std::string cli_name;
     std::string cli_entry;
     std::string cli_link;
+    // Non-empty for in-place bundle/directory installs whose staging & state
+    // live under default_bundle_state_root (e.g. "/Applications/MiniCut.app"
+    // on macOS or "/opt/com.vantu.minicut" / "~/Apps/MiniCut" on Linux).
+    std::string target_path;
 };
 
 [[nodiscard]] Result<InstallState> load_state(const Layout& layout);

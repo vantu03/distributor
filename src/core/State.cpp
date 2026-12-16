@@ -59,6 +59,18 @@ Result<stdfs::path> default_install_root(std::string_view app_id) {
 #endif
 }
 
+Result<stdfs::path> default_bundle_state_root(std::string_view app_id) {
+    if (!package::is_valid_app_id(app_id)) return fail(Errc::invalid_argument, "invalid app id");
+    DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
+#if defined(_WIN32)
+    return data / "Programs" / "DistributorBundles" / fs::from_utf8(app_id);
+#elif defined(__APPLE__)
+    return data / "Distributor" / "Bundles" / fs::from_utf8(app_id);
+#else
+    return data / "distributor" / "bundles" / fs::from_utf8(app_id);
+#endif
+}
+
 Result<UserPaths> user_paths_for(std::string_view app_id) {
     if (!package::is_valid_app_id(app_id)) return fail(Errc::invalid_argument, "invalid app id");
     DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
@@ -114,6 +126,7 @@ std::string serialize_state(const InstallState& s) {
                                 {"attempts", s.trial->attempts},
                                 {"max_attempts", s.trial->max_attempts}}
                          : json(nullptr);
+    if (!s.target_path.empty()) j["target_path"] = s.target_path;
     return j.dump(2) + "\n";
 }
 
@@ -151,6 +164,7 @@ Result<InstallState> parse_state(std::string_view text) {
         s.updated_at = j.value("updated_at", std::int64_t{0});
         s.last_error = j.value("last_error", std::string());
         s.auto_update = j.value("auto_update", false);
+        s.target_path = j.value("target_path", std::string());
         // Versions are used as directory names: validate them strictly.
         for (const std::string* v : {&s.current, &s.last_known_good}) {
             if (!v->empty() && !Version::parse(*v)) return fail(Errc::corrupt, "install state: invalid version " + *v);

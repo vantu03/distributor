@@ -156,12 +156,17 @@ public:
     [[nodiscard]] const Layout& layout() const noexcept { return layout_; }
 
 private:
-    UpdateClient(Layout layout, ClientOptions options, bool check_only, std::optional<InstallState> synthetic_state)
+    UpdateClient(Layout layout, ClientOptions options, bool check_only, std::optional<InstallState> synthetic_state,
+                 std::optional<stdfs::path> bundled_updater = std::nullopt,
+                 std::optional<stdfs::path> bundled_root_json = std::nullopt)
         : layout_(std::move(layout)),
           options_(std::move(options)),
           check_only_(check_only),
-          synthetic_state_(std::move(synthetic_state)) {}
+          synthetic_state_(std::move(synthetic_state)),
+          bundled_updater_(std::move(bundled_updater)),
+          bundled_root_json_(std::move(bundled_root_json)) {}
     Result<InstallState> current_state() const;
+    Result<package::Root> resolve_trust_root(const InstallState& s) const;
     std::vector<std::pair<std::string, std::string>> merge_headers(
         const std::optional<std::string>& auth_token,
         const std::vector<std::pair<std::string, std::string>>& extra) const;
@@ -180,6 +185,8 @@ private:
     ClientOptions options_;
     bool check_only_ = false;
     std::optional<InstallState> synthetic_state_;
+    std::optional<stdfs::path> bundled_updater_;
+    std::optional<stdfs::path> bundled_root_json_;
     mutable std::mutex mutex_;
 };
 

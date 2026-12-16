@@ -10,6 +10,7 @@ add_library(distributor_foundation STATIC
     foundation/Runtime.cpp
     foundation/Process.cpp
     foundation/Http.cpp
+    platform/macos/DsStore.cpp
 )
 add_library(Distributor::Foundation ALIAS distributor_foundation)
 target_include_directories(distributor_foundation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

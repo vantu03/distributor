@@ -6,6 +6,7 @@
 #if defined(__APPLE__)
 
 #include "platform/macos/PlatformApple.hpp"
+#include "platform/macos/DsStore.hpp"
 
 #include "foundation/Error.hpp"
 #include "foundation/Fs.hpp"
@@ -180,23 +181,91 @@ Result<> create_dmg(const stdfs::path& app_bundle, const stdfs::path& output_dmg
         }
     }
 
-    // Embed custom DMG volume icon (.VolumeIcon.icns + Finder kHasCustomIcon flag).
+    // Embed custom DMG volume icon (.VolumeIcon.icns). Setting kHasCustomIcon
+    // must happen on the mounted HFS+ volume root because `hdiutil create
+    // -srcfolder` copies children of `staging` rather than its root FinderInfo.
+    bool has_volume_icon = false;
     std::error_code iec;
     stdfs::path icns = (!volume_icon_icns.empty() && stdfs::is_regular_file(volume_icon_icns, iec))
                            ? volume_icon_icns
                            : (!staged_app.empty() ? find_app_icns(staged_app) : stdfs::path{});
     if (!icns.empty()) {
         if (auto cp = fs::copy_file(icns, staging / ".VolumeIcon.icns", false); cp) {
+            has_volume_icon = true;
+        }
+    }
+
+    // Write a compact Finder .DS_Store layout so macOS opens the DMG in a clean
+    // 540x320 icon-view window with `<App>.app` on the left and `Applications` on the right.
+    if (!staged_app.empty()) {
+        DmgFinderLayout layout;
+        layout.app_bundle_name = fs::to_utf8(staged_app.filename());
+        if (auto ds = build_dmg_ds_store(layout); ds) {
+            const std::string_view sv(reinterpret_cast<const char*>(ds->data()), ds->size());
+            DIST_TRY(fs::write_file_atomic(staging / ".DS_Store", sv));
+        }
+    }
+
+    // Use HFS+ for maximum macOS Finder compatibility (.DS_Store layout + .VolumeIcon.icns).
+    if (has_volume_icon) {
+        stdfs::path rw_dmg = fs::temp_sibling(output_dmg, "dmg-rw");
+        rw_dmg += ".dmg";
+        const stdfs::path rw_mnt = fs::temp_sibling(output_dmg, "dmg-mnt");
+        (void)fs::remove_all(rw_dmg);
+        (void)fs::remove_all(rw_mnt);
+        struct RwCleanup {
+            stdfs::path dmg;
+            stdfs::path mnt;
+            bool attached = false;
+            ~RwCleanup() {
+                if (attached && !mnt.empty()) {
+                    (void)process::run({"/usr/bin/hdiutil", {"detach", "-force", mnt.string()}, {}, {}, false});
+                }
+                if (!mnt.empty()) (void)fs::remove_all(mnt);
+                if (!dmg.empty()) (void)fs::remove_all(dmg);
+            }
+        } rw_cleanup{rw_dmg, rw_mnt, false};
+
+        process::SpawnOptions create_rw;
+        create_rw.executable = "/usr/bin/hdiutil";
+        create_rw.args = {"create", "-volname", std::string(volume_name), "-fs", "HFS+", "-srcfolder", staging.string(),
+                          "-ov", "-format", "UDRW", rw_dmg.string()};
+        DIST_ASSIGN(const int rw_rc, process::run(create_rw));
+        if (rw_rc != 0) return fail(Errc::state, "hdiutil create (UDRW) failed");
+
+        DIST_TRY(fs::create_directories(rw_mnt));
+        process::SpawnOptions attach;
+        attach.executable = "/usr/bin/hdiutil";
+        attach.args = {"attach", "-readwrite", "-noverify", "-nobrowse", "-mountpoint", rw_mnt.string(), rw_dmg.string()};
+        DIST_ASSIGN(const int att_rc, process::run(attach));
+        if (att_rc == 0) {
+            rw_cleanup.attached = true;
             std::array<unsigned char, 32> finder_info{};
             finder_info[8] = 0x04;  // kHasCustomIcon (0x0400 big-endian at offset 8)
-            (void)::setxattr(staging.c_str(), "com.apple.FinderInfo", finder_info.data(), finder_info.size(), 0, 0);
+            (void)::setxattr(rw_mnt.c_str(), "com.apple.FinderInfo", finder_info.data(), finder_info.size(), 0, 0);
+            process::SpawnOptions detach;
+            detach.executable = "/usr/bin/hdiutil";
+            detach.args = {"detach", rw_mnt.string()};
+            const auto det_rc = process::run(detach);
+            if (!det_rc || *det_rc != 0) {
+                (void)process::run({"/usr/bin/hdiutil", {"detach", "-force", rw_mnt.string()}, {}, {}, false});
+            }
+            rw_cleanup.attached = false;
         }
+
+        process::SpawnOptions conv;
+        conv.executable = "/usr/bin/hdiutil";
+        conv.args = {"convert", rw_dmg.string(), "-format", "UDZO", "-imagekey", "zlib-level=9", "-ov", "-o",
+                     output_dmg.string()};
+        DIST_ASSIGN(const int conv_rc, process::run(conv));
+        if (conv_rc != 0) return fail(Errc::state, "hdiutil convert (UDZO) failed");
+        return {};
     }
 
     process::SpawnOptions o;
     o.executable = "/usr/bin/hdiutil";
-    o.args = {"create", "-volname", std::string(volume_name), "-srcfolder", staging.string(), "-ov", "-format",
-              "UDZO", output_dmg.string()};
+    o.args = {"create", "-volname", std::string(volume_name), "-fs", "HFS+", "-srcfolder", staging.string(), "-ov",
+              "-format", "UDZO", output_dmg.string()};
     DIST_ASSIGN(const int rc, process::run(o));
     if (rc != 0) return fail(Errc::state, "hdiutil create failed");
     return {};
