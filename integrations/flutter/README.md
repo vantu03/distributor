@@ -1,63 +1,114 @@
 # distributor_flutter
 
-Headless native application update engine and cross-platform distribution SDK
-for Flutter.
+[![pub.dev](https://img.shields.io/pub/v/distributor_flutter)](https://pub.dev/packages/distributor_flutter)
+[![GitHub Release](https://img.shields.io/github/v/release/vantu03/distributor)](https://github.com/vantu03/distributor/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/vantu03/distributor/blob/main/LICENSE)
 
-## Key Design Principles
+**Headless native application update engine and cross-platform distribution SDK
+for Flutter**, backed by [Distributor](https://github.com/vantu03/distributor)'s
+C++26 core (`libdistributor`, ISO C11 ABI v1, 41 exported symbols).
 
-- **100% Headless (API & update flow only):** `distributor_flutter` renders
-  **zero UI** and **never** auto-opens URLs, browsers, or app stores. Your
-  application owns all dialogs, banners, prompts, and external navigation.
-- **Auto-update OFF by default:** `autoUpdate` defaults to `false`. Checks only
-  report update availability (`hasUpdate`, `latestVersion`, `downloadUrl`,
-  `inAppInstallSupported`) so your UI decides when to download or apply.
-- **Prebuilt Native Assets via `hook/build.dart` (SHA-256 verified, cached locally):**
-  Desktop targets automatically download the pinned `libdistributor` C ABI shared
-  library from GitHub Releases (verified against `DISTRIBUTOR_SDK.json` SHA-256
-  checksums and cached in `.dart_tool/hooks_runner/shared/` for offline reuse):
-  - **Windows x64 & arm64** (`distributor.dll`, static CRT `/MT`, native WinHTTP + `WinVerifyTrust`)
-  - **macOS arm64 & x64** (`libdistributor.1.dylib`, deployment target 13.3+, static `curl[mbedtls]`, `renamex_np` swap + `codesign`)
-  - **Linux x64 & arm64** (`libdistributor.so.1`, static `curl[mbedtls]` + static libstdc++)
-  - **Offline / C++ dev overrides:** pass `library_path` (`DISTRIBUTOR_LIBRARY_PATH`),
-    `sdk_dir` (`DISTRIBUTOR_SDK_DIR`), or `hooks.user_defines.distributor_flutter.local_build: true`
-    (`DISTRIBUTOR_LOCAL_BUILD=1`) to use a local build without network access.
-- **Direct desktop in-app self-updates:** Windows installers (`-setup.exe`),
+`distributor_flutter` is the **in-app runtime**. For desktop in-app
+self-updates, package your compiled Flutter desktop app with the standalone
+[`distributor` CLI](https://github.com/vantu03/distributor/releases/latest)
+(zero .NET, Rust, Python, Node.js, Inno Setup, WiX, `dpkg-deb`, or `rpmbuild`
+required).
+
+---
+
+## Scope & Design Philosophy
+
+### What `distributor_flutter` Does
+- **100% headless (API & update lifecycle only):** Renders **zero UI**, never
+  silently auto-updates (`autoUpdate` defaults to `false`), never forces a
+  restart after download, and never auto-opens browsers or app stores.
+- **App-owned backend APIs or `manifest.json`:** Query your own backend with
+  `Dio`/`http` and pass typed fields into `evaluateUpdate(DistributorRemoteRelease(...))`,
+  or point `checkForUpdates()` at a signed Distributor repository / `manifest.json`.
+- **Direct desktop in-app self-updates:** Supports Windows (`-setup.exe`),
   macOS `.app` bundles (installed via `.dmg`, `.pkg`, or `.zip`), and Linux
-  installs (`-setup`, `.deb`, `.rpm`, and `portable.tar.zst`) all support signed
-  `.distdelta` / `.distpkg` in-app updates with atomic replacement and 1-step
-  rollback.
-- **Non-installer platforms (iOS, Android, Web, Store, read-only mounts):** Zero
-  desktop binaries are bundled. Version checks still detect new releases and
-  return `inAppInstallSupported == false` along with `latestVersion` and
-  `downloadUrl` / `storeUri` as plain data.
-- **User data isolation:** `client.getUserPaths()` / `DistributorClient.getUserPathsForApp(appId)`
-  resolve OS-standard data, config, and cache directories strictly outside the
-  installation directory so updates never overwrite user databases/projects and
-  uninstallation preserves user data by default.
-- **App-owned custom backend APIs supported:** Pass per-check parameters
-  (`feedUrl`, `currentVersion`, `channel`, `platform`, `arch`, `authToken`,
-  `headers`) or call your own backend API and pass typed fields directly into
-  `evaluateUpdate(DistributorRemoteRelease(...))` without being forced into a
-  single JSON schema.
+  (`-setup`, portable `.tar.zst`, and Distributor-built `.deb`/`.rpm`) with
+  signed `.distdelta` binary patches, automatic `.distpkg` fallback, atomic
+  replacement, and 1-step rollback.
+- **Safe check-only mode on non-installer platforms:** On iOS, Android, Web,
+  Store-managed installs, read-only `.dmg` mounts (`/Volumes/`), macOS
+  `AppTranslocation`, and `flutter run` dev builds, checks still detect new
+  versions and return `inAppInstallSupported == false` plus `downloadUrl` /
+  `storeUri` as plain data.
+- **User data isolation:** `client.getUserPaths()` and
+  `DistributorClient.getUserPathsForApp(appId)` return OS-standard data, config,
+  and cache directories strictly outside `installRoot` so updates never
+  overwrite databases/projects and uninstall preserves user data by default.
+
+### Explicit Non-Goals
+- **No built-in UI widgets:** Dialogs, progress bars, release-note sheets, and
+  "Restart to update" buttons are owned by your Flutter app.
+- **No hosted CDN or release server:** Host releases on GitHub Releases, S3/R2,
+  or your own HTTPS server.
+- **Does not bypass OS trust policies:** Windows SmartScreen and macOS
+  Gatekeeper still require real Authenticode and Apple Developer ID +
+  notarization certificates when distributing installers to end users.
+
+---
+
+## Platform Support, Native Footprint & Verification Status
+
+Desktop targets automatically download the SHA-256-verified prebuilt
+`libdistributor` binary via Dart Native Assets (`hook/build.dart` +
+`DISTRIBUTOR_SDK.json`) and cache it in `.dart_tool/hooks_runner/shared/` for
+offline reuse. Mobile and Web bundle **zero** native binaries.
+
+| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.4`) | Verification Status |
+| --- | --- | --- | --- |
+| **Windows x64** | Yes (`-setup.exe`, detached updater, WinHTTP Range resume, rollback) | `767 KB` (static `/MT`) | **Natively tested on Windows 11 x64** |
+| **Windows ARM64** | Yes (same as Windows x64) | `695 KB` (static `/MT`) | **Cross-compiled + PE/ABI verified** (native ARM64 hardware runtime pending) |
+| **macOS ARM64** | Yes (`.app` via `.dmg`/`.pkg`/`.zip`, `renamex_np` swap + rollback) | `1.1 MB` (macOS 13.3+) | **Natively tested on Apple Silicon** (including live GitHub `.app` delta upgrade) |
+| **macOS x64** | Yes (same as macOS ARM64) | `1.2 MB` (macOS 13.3+) | **`x86_64` slice & Universal verified on Apple Silicon** (native Intel runtime pending) |
+| **Linux x64** | Yes (`-setup` zero-`sudo`, portable `.tar.zst`, `.deb`/`.rpm` via `pkexec` with non-root relaunch) | `1.8 MB` (static `libstdc++` + `curl[mbedtls]`) | **Natively tested on Linux x64** (including live GitHub delta upgrade) |
+| **Linux ARM64** | Yes (same as Linux x64) | `1.6 MB` (`libc`/`libm` only) | **Cross-compiled + QEMU E2E verified** (native ARM64 hardware runtime pending) |
+| **iOS / Android / Web** | Check-only (`inAppInstallSupported == false`, data only) | `0 B` | **Unit tested** across Linux, Windows, and macOS |
+
+**Requirements:** Dart SDK `^3.14.0`, Flutter `>=3.24.0` (with Dart Native
+Assets). End-user Flutter projects do **not** need CMake, vcpkg, or a C++
+compiler.
+
+---
 
 ## Recommended Architecture (4-Stage Update Flow)
 
 | Stage | Recommended Owner | Why |
 | --- | --- | --- |
-| **1. Check for updates** | **Application (`Dio` / `http`) + `evaluateUpdate(...)`** | Reuses your app's interceptors (Bearer/refresh tokens, device ID, retry, logging, proxy), imposes zero rigid `manifest.json` schema, and shares the same API across Desktop, iOS, Android, and Web. |
-| **2. Decide UI & timing** | **Application (UI & State)** | Your app owns dialogs, release notes, "Update now", and `forceUpdate` — Distributor never renders UI or silently auto-updates. |
-| **3. Download & verify** | **Native (`distributor`)** | C++ engine handles HTTP Range resume, streams `.distdelta` / `.distpkg` directly to disk (zero Dart RAM pressure), verifies SHA-256 + Ed25519 signatures natively, and automatically falls back from delta to full `.distpkg` on failure. |
-| **4. Apply & rollback** | **Native (`distributor`)** | OS-level binary replacement (`renamex_np` on macOS, detached updater on Windows/Linux) with automatic rollback if the updated app crashes before calling `markHealthy()`. |
+| **1. Check for updates** | **Application (`Dio` / `http`) + `evaluateUpdate(...)`** | Reuses your app's auth interceptors (Bearer/refresh tokens, device ID, retry, proxy), avoids locking into a single `manifest.json` schema, and shares one API across Desktop, iOS, Android, and Web. |
+| **2. Decide UI & timing** | **Application (UI & State)** | Your app controls dialogs, release notes, "Update now", and `forceUpdate` — `distributor_flutter` never renders UI or auto-updates silently. |
+| **3. Download & verify** | **Native (`libdistributor`)** | C++ worker thread handles HTTP Range resume, streams `.distdelta` / `.distpkg` straight to disk (zero Dart isolate blocking or RAM spikes), verifies SHA-256 + Ed25519 natively, and falls back from delta to full `.distpkg` automatically. |
+| **4. Apply & rollback** | **Native (`distributor-updater`)** | Once the user explicitly clicks **Restart to update**, `applyAndRestart()` hands off to the native updater for atomic binary replacement with automatic 1-step rollback if the new version crashes before calling `markHealthy()`. |
+
+---
+
+## Installation
+
+```yaml
+dependencies:
+  distributor_flutter: ^1.0.4
+```
+
+### Offline / Local Native Library Overrides
+If your CI or local environment cannot reach GitHub Releases during build:
+- Pass `library_path` (`DISTRIBUTOR_LIBRARY_PATH=/path/to/libdistributor.*`)
+- Or pass `sdk_dir` (`DISTRIBUTOR_SDK_DIR=/path/to/extracted-sdk`)
+- Or opt into a local C++ build with `DISTRIBUTOR_LOCAL_BUILD=1` (`hooks.user_defines.distributor_flutter.local_build: true`)
+
+---
 
 ## Quick Start
 
-### 1. Recommended Flow: App-Owned Backend API (`Dio`/`http`) + Native Download/Apply
+### 1. Recommended Flow: App-Owned Backend API + Manual User Restart
 
 ```dart
 import 'dart:io';
 import 'package:distributor_flutter/distributor_flutter.dart';
 
-Future<void> checkAndUpdateWithOwnApi() async {
+Future<void> checkAndStageWithOwnApi() async {
   final client = DistributorClient.open();
   final controller = DesktopUpdateController(client);
 
@@ -65,15 +116,15 @@ Future<void> checkAndUpdateWithOwnApi() async {
   controller.markHealthy();
 
   // Stage 1: Fetch release metadata with your app's own HTTP client (Dio/http).
-  // Pass the full .distpkg in downloadUrl/sha256 and any matching .distdelta in delta*.
-  final release = const DistributorRemoteRelease(
+  // Always pass the full .distpkg in downloadUrl/sha256 plus any matching .distdelta.
+  const release = DistributorRemoteRelease(
     version: '2.1.0',
-    downloadUrl: 'https://cdn.example.com/app-2.1.0-linux-x64.distpkg',
+    downloadUrl: 'https://cdn.example.com/MyApp-2.1.0-linux-x64-full.distpkg',
     sha256: '<64-hex-full-sha256>',
     downloadSize: 52428800,
     signature: '<optional-base64-ed25519-signature>',
     keyId: '<optional-key-id>',
-    deltaUrl: 'https://cdn.example.com/app-2.0.0-to-2.1.0-linux-x64.distdelta',
+    deltaUrl: 'https://cdn.example.com/MyApp-2.1.0-from-2.0.0-linux-x64.distdelta',
     deltaSha256: '<64-hex-delta-sha256>',
     deltaSize: 4194304,
     deltaFromVersion: '2.0.0',
@@ -83,15 +134,18 @@ Future<void> checkAndUpdateWithOwnApi() async {
 
   final update = controller.evaluateUpdate(release);
 
-  // Stage 2: Your app owns the dialog/banner and waits for explicit user confirmation.
+  // Stage 2: Your UI listens to `controller` (ChangeNotifier) and waits for user action.
   if (update != null && update.hasUpdate && update.inAppInstallSupported) {
-    // Stage 3: Native C++ downloads (.distdelta first, auto-fallback to .distpkg),
-    // resumes via HTTP Range, and verifies SHA-256 + Ed25519.
-    final ok = await controller.downloadUpdate();
-    if (ok) {
-      // Stage 4: Native updater swaps binaries cleanly and auto-rollbacks on crash.
+    // Stage 3: Native download with progress (`controller.progress`) and auto-fallback.
+    // Ends in `UpdatePhase.readyToApply` without restarting the app automatically.
+    final staged = await controller.downloadUpdate();
+    if (staged && controller.phase == UpdatePhase.readyToApply) {
+      // Show a "Restart to update" button in your UI; only call applyAndRestart()
+      // once the user explicitly confirms:
       await controller.applyAndRestart(
-        onBeforeExit: () async { /* flush open documents/databases */ },
+        onBeforeExit: () async {
+          // Flush open documents / SQLite databases before exit.
+        },
         exitProcess: () => exit(0),
       );
     }
@@ -136,13 +190,58 @@ final distributor = UnifiedDistributor(
 final result = await distributor.checkForUpdates();
 if (result != null && result.hasUpdate) {
   if (result.canApplyInApp) {
-    // Trigger your desktop update UI flow.
+    // Trigger your desktop download / restart UI flow.
   } else {
-    // Non-installer platform: your app decides whether to show result.downloadUrl
-    // or continue running.
+    // Non-installer platform (iOS, Android, Web, dev run):
+    // your app decides whether to present result.downloadUrl or continue.
   }
 }
 ```
+
+### 4. Packaging Your Flutter Desktop App for In-App Updates
+
+Download the `distributor` CLI from
+[GitHub Releases](https://github.com/vantu03/distributor/releases/latest), build
+your Flutter desktop release, and package it so `distributor-updater` and your
+Ed25519 trust root are embedded automatically:
+
+```sh
+distributor init --app-id com.example.myapp --name "MyApp"
+distributor keygen
+distributor package --input ./build/linux/x64/release/bundle --version 1.0.0 \
+  --format distpkg --format setup --format deb --format portable
+```
+
+---
+
+## Known Limitations & Caveats
+
+- **`flutter run` dev builds run in `check_only` mode:** Running directly from
+  `build/<platform>/debug/` has no packaged installation layout or embedded
+  `distributor-updater`, so `inAppInstallSupported` intentionally returns
+  `false` to avoid overwriting development build folders. Test in-app patching
+  using a packaged build (`distributor package`).
+- **OS code-signing is still required for trust:** Unsigned Windows `.exe`
+  installers trigger SmartScreen warnings and unsigned macOS `.dmg`/`.pkg`
+  bundles trigger Gatekeeper until signed and notarized with your own publisher
+  certificates (`distributor sign`).
+- **Ubuntu 24.04+ `.deb` double-click behavior:** Ubuntu 24.04+ defaults local
+  `.deb` double-clicks to Archive Manager. Ship `sudo apt install ./MyApp.deb`
+  instructions or distribute Distributor's per-user `-setup` GUI installer
+  (no `sudo` required).
+- **Single-file delta cap:** Individual modified files larger than `64 MiB` are
+  stored as compressed full entries rather than prefix-patched to keep update
+  memory bounded.
+
+---
+
+## Documentation & Links
+
+- [Repository & Architecture Overview](https://github.com/vantu03/distributor#readme)
+- [CLI Packaging Reference](https://github.com/vantu03/distributor/blob/main/docs/cli.md)
+- [Platform Support Matrix](https://github.com/vantu03/distributor/blob/main/docs/platform-support.md)
+- [Threat Model & Security](https://github.com/vantu03/distributor/blob/main/docs/threat-model.md)
+- [Prebuilt Desktop SDKs & CLI Releases](https://github.com/vantu03/distributor/releases)
 
 ## License
 
