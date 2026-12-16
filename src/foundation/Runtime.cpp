@@ -60,6 +60,18 @@ bool is_supported_os(std::string_view os) noexcept {
 
 bool is_supported_arch(std::string_view arch) noexcept { return arch == "x64" || arch == "arm64"; }
 
+bool is_supported_package_arch(std::string_view os, std::string_view arch) noexcept {
+    if (!is_supported_os(os)) return false;
+    if (is_supported_arch(arch)) return true;
+    return os == "macos" && arch == "universal";
+}
+
+bool is_arch_compatible(std::string_view os, std::string_view package_arch, std::string_view host_arch) noexcept {
+    if (!is_supported_package_arch(os, package_arch) || !is_supported_arch(host_arch)) return false;
+    if (package_arch == host_arch) return true;
+    return os == "macos" && package_arch == "universal";
+}
+
 std::optional<std::string> env(std::string_view name) {
 #if defined(_WIN32)
     const std::wstring wname = fs::from_utf8(name).wstring();
@@ -115,6 +127,42 @@ Result<std::filesystem::path> user_data_dir() {
     }
     DIST_ASSIGN(auto home, home_dir());
     return home / ".local" / "share";
+#endif
+}
+
+Result<std::filesystem::path> user_config_dir() {
+#if defined(_WIN32)
+    PWSTR raw = nullptr;
+    if (FAILED(::SHGetKnownFolderPath(FOLDERID_RoamingAppData, KF_FLAG_CREATE, nullptr, &raw))) {
+        return fail(Errc::not_found, "cannot resolve %APPDATA%");
+    }
+    std::filesystem::path p(raw);
+    ::CoTaskMemFree(raw);
+    return p;
+#elif defined(__APPLE__)
+    DIST_ASSIGN(auto home, home_dir());
+    return home / "Library" / "Preferences";
+#else
+    if (auto xdg = env("XDG_CONFIG_HOME"); xdg && !xdg->empty() && xdg->front() == '/') {
+        return std::filesystem::path(*xdg);
+    }
+    DIST_ASSIGN(auto home, home_dir());
+    return home / ".config";
+#endif
+}
+
+Result<std::filesystem::path> user_cache_dir() {
+#if defined(_WIN32)
+    return user_data_dir();
+#elif defined(__APPLE__)
+    DIST_ASSIGN(auto home, home_dir());
+    return home / "Library" / "Caches";
+#else
+    if (auto xdg = env("XDG_CACHE_HOME"); xdg && !xdg->empty() && xdg->front() == '/') {
+        return std::filesystem::path(*xdg);
+    }
+    DIST_ASSIGN(auto home, home_dir());
+    return home / ".cache";
 #endif
 }
 

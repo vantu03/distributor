@@ -21,7 +21,13 @@ struct InstallOptions {
     stdfs::path launcher_binary;    // distributor-launcher to copy as <root>/<launcher>
     stdfs::path updater_binary;     // distributor-updater to copy into <root>
     std::uint64_t updater_binary_size = 0;  // copy only this prefix (strips a setup payload)
+    std::string cli_name;           // optional CLI command name (empty = no CLI installed)
+    std::string cli_entry;          // optional CLI executable path inside the package
+    stdfs::path cli_shim_binary;    // optional distributor-cli-shim copied as <root>/bin/<cli_name>[.exe]
+    bool install_cli = true;        // false disables CLI shim & symlink installation (--no-cli)
+    std::optional<stdfs::path> cli_link_dir;  // override symlink directory (defaults to ~/.local/bin on Unix)
     std::string icon;               // icon path inside the package (optional)
+    std::string publisher;          // publisher / author name for desktop integration (optional)
     bool desktop_integration = true;
     ProgressFn progress;
     std::shared_ptr<Logger> logger;
@@ -61,6 +67,14 @@ struct DesktopEntry {
 };
 [[nodiscard]] Result<> register_application(const DesktopEntry& entry);
 [[nodiscard]] Result<> unregister_application(std::string_view app_id);
+
+// Registers a user-level CLI symlink without modifying PATH or shell rc files:
+//   - Linux & macOS: <link_dir>/<cli_name> -> <cli_shim> (default ~/.local/bin)
+//   - Windows:       no-op (never modifies HKCU\Environment\Path; returns empty path)
+[[nodiscard]] Result<stdfs::path> register_cli_link(std::string_view cli_name, const stdfs::path& cli_shim,
+                                                    const std::optional<stdfs::path>& link_dir = std::nullopt);
+// Removes a CLI symlink only if it still points to `expected_target`.
+[[nodiscard]] Result<> unregister_cli_link(const stdfs::path& link_path, const stdfs::path& expected_target);
 }  // namespace integration
 
 }  // namespace distributor::core

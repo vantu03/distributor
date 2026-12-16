@@ -28,12 +28,20 @@ struct SpawnOptions {
     bool detached = false;
 };
 
+struct CaptureResult {
+    int exit_code = -1;
+    std::string stdout_text;
+    std::string stderr_text;
+};
+
 [[nodiscard]] Pid current_pid() noexcept;
 [[nodiscard]] Result<std::filesystem::path> current_executable();
 
 [[nodiscard]] Result<Pid> spawn(const SpawnOptions& options);
 // Spawns a child, inherits stdio and waits; returns the exit code.
 [[nodiscard]] Result<int> run(const SpawnOptions& options);
+// Spawns a child, captures stdout and stderr (bounded by max_bytes each) and waits.
+[[nodiscard]] Result<CaptureResult> run_capture(const SpawnOptions& options, std::size_t max_bytes = 1u << 20);
 // Waits for a direct child spawned with detached=false.
 [[nodiscard]] Result<int> wait_child(Pid pid);
 // Non-blocking poll for a direct child; std::nullopt while still running.

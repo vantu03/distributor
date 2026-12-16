@@ -68,16 +68,26 @@ namespace platform {
 
 // Distributor platform identifiers: "linux", "windows", "macos".
 [[nodiscard]] std::string_view current_os() noexcept;
-// "x64", "arm64" (only these are supported desktop targets).
+// "x64", "arm64" (host CPU architectures for supported desktop targets).
 [[nodiscard]] std::string_view current_arch() noexcept;
 [[nodiscard]] bool is_supported_os(std::string_view os) noexcept;
 [[nodiscard]] bool is_supported_arch(std::string_view arch) noexcept;
+// Supported package architecture for a target OS: "x64" and "arm64" on all
+// supported OSes, plus "universal" (lipo fat binary) on "macos".
+[[nodiscard]] bool is_supported_package_arch(std::string_view os, std::string_view arch) noexcept;
+// Whether a package built for (os, package_arch) can execute on (os, host_arch).
+[[nodiscard]] bool is_arch_compatible(std::string_view os, std::string_view package_arch,
+                                      std::string_view host_arch) noexcept;
 
 [[nodiscard]] std::optional<std::string> env(std::string_view name);
 
-// Per-user data root: $XDG_DATA_HOME or ~/.local/share (Linux),
-// %LOCALAPPDATA% (Windows), ~/Library/Application Support (macOS).
+// Per-user directories:
+//   Linux:   $XDG_DATA_HOME (~/.local/share), $XDG_CONFIG_HOME (~/.config), $XDG_CACHE_HOME (~/.cache)
+//   macOS:   ~/Library/Application Support, ~/Library/Preferences, ~/Library/Caches
+//   Windows: %LOCALAPPDATA% (local), %APPDATA% (config/roaming), %LOCALAPPDATA% (cache)
 [[nodiscard]] Result<std::filesystem::path> user_data_dir();
+[[nodiscard]] Result<std::filesystem::path> user_config_dir();
+[[nodiscard]] Result<std::filesystem::path> user_cache_dir();
 [[nodiscard]] Result<std::filesystem::path> home_dir();
 
 // Seconds since the Unix epoch (UTC) and RFC 3339 formatting/parsing.

@@ -1,0 +1,83 @@
+## 1.0.3
+
+- **Updated native C ABI engine (`libdistributor` v1.0.3)** across all 6 desktop
+  targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`,
+  `windows-x64`, `windows-arm64`) pinned by SHA-256 in `DISTRIBUTOR_SDK.json`.
+- **Cleaner release packaging & desktop UX (CLI & native installers):**
+  - Release filenames default to sanitized `app.name` (with `package.artifact_name`
+    / `--artifact-name` override) instead of exposing reverse-DNS `app.id`.
+  - macOS `.dmg` now stages `<App>.app` alongside an `Applications -> /Applications`
+    drag-and-drop symlink and `.VolumeIcon.icns`; `.pkg` builds non-relocatable
+    `productbuild` archives; `.zip` uses `ditto` to preserve bundle signatures and
+    symlinks.
+  - Windows `*-setup.exe` and `launcher.exe` now embed an `asInvoker` / Win10-11 /
+    PerMonitorV2 manifest, run under the Windows GUI subsystem with DLL sideload
+    hardening, and automatically patch app `VERSIONINFO` and icons (from `.ico`
+    or extracted straight from the main entry `.exe`).
+  - Linux `.deb` and `.rpm` packages install freedesktop `hicolor` app icons and
+    support project-relative icon paths.
+  - Expanded macOS signing/notarization with separate `macos_installer_identity`,
+    App Store Connect `.p8` API key auth, automatic `notarytool log` diagnostics,
+    and `spctl --assess` verification.
+- **Safer desktop install integration:** Avoids pointing shortcuts or ARP
+  `DisplayIcon` at non-existent relative icon paths, falling back cleanly to the
+  icon-bearing launcher executable.
+
+## 1.0.2
+
+- **Incremental binary delta (`.distdelta`) support for app-owned custom APIs:**
+  `DistributorRemoteRelease` now accepts optional `deltaUrl`, `deltaSha256`,
+  `deltaSize`, and `deltaFromVersion` parameters alongside the full `.distpkg`
+  artifact; the native engine automatically attempts the delta first and falls
+  back to the full package on any failure.
+- **Expanded headless controller & update metadata:** Added
+  `DistributorUpdateInfo.usingDelta`, `DistributionCheckResult.usingDelta`,
+  `DesktopUpdateController.usingDelta`, `DesktopUpdateController.cliName`,
+  `DesktopUpdateController.cliBinDir`, and `downloadUpdate([release])` shorthand
+  for custom-backend flows.
+- **Prebuilt Native Assets via GitHub Releases + SHA-256 verification:**
+  `hook/build.dart` now downloads the platform-specific `libdistributor` archive
+  pinned in `DISTRIBUTOR_SDK.json` into Dart's shared hook cache (verifying both
+  archive and library SHA-256 digests) instead of bundling multi-architecture
+  binaries inside the package tarball. Supports offline overrides via
+  `library_path`, `sdk_dir`, and opt-in `local_build: true`.
+- Published and verified all 6 desktop prebuilt SDK archives at `v1.0.2`
+  (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`,
+  `windows-arm64`).
+
+## 1.0.1
+
+- **Full 6-architecture desktop Native Assets coverage:** Added bundled prebuilt
+  `libdistributor` v1.0.1 binaries for **Linux arm64 (`aarch64`)** and
+  **Windows arm64 (`AA64`)** alongside **Linux x64**, **Windows x64**,
+  **macOS arm64**, and **macOS x64**.
+- Updated `hook/build.dart` and documentation for all 6 bundled desktop targets
+  (zero network download, zero git dependency, zero desktop binaries on
+  iOS/Android/Web).
+
+## 1.0.0
+
+- **Complete rewrite onto the independent Distributor C++26 Native Core**
+  (replaces the legacy 0.3.x Velopack-based implementation with a clean,
+  self-contained C ABI `libdistributor` v1.0.0 engine).
+- **Direct bundled Native Assets (zero external download / zero git link):**
+  Prebuilt `libdistributor` binaries are bundled directly in `blobs/` for
+  **Windows x64**, **macOS arm64**, **macOS x64**, and **Linux x64** and wired
+  automatically via Dart Native Assets (`hook/build.dart`).
+- **100% headless API:** Zero UI widgets and zero automatic URL/store
+  navigation. Auto-update is OFF by default (`autoUpdate == false`).
+- **Typed C ABI & custom backend support:** Added `DistributorCheckOptions`
+  (`feedUrl`, `currentVersion`, `channel`, `platform`, `arch`, `authToken`,
+  `headers`, `autoUpdate`), `evaluateUpdate(DistributorRemoteRelease)`,
+  `ManifestUpdateProvider`, and `CustomApiUpdateProvider`.
+- **Safe desktop lifecycle:** Atomic staged updates, resumable HTTP downloads
+  (WinHTTP on Windows, `curl[mbedtls]` on macOS/Linux), trial launch
+  supervision with automatic 1-step rollback and blocklisting, isolated user
+  data paths (`getUserPaths` / `getUserPathsForApp`), and clean uninstallation
+  preserving user data.
+- **Optional companion CLI metadata:** `DistributorInstallInfo` exposes
+  `cliName` and `cliBinDir` when an application ships an optional CLI shim
+  alongside the GUI app.
+- **Check-only mobile/web/store support:** iOS, Android, Web, and externally
+  managed packages report `hasUpdate` and `latestVersion` with
+  `inAppInstallSupported == false` without bundling any desktop native assets.

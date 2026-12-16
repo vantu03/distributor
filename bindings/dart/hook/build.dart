@@ -4,6 +4,14 @@
 // Bundles ONLY the official libdistributor C ABI shared library for desktop
 // targets (Windows, macOS, Linux). Never bundles the CLI or packaging engine,
 // and emits zero assets on mobile/web targets.
+//
+// Resolution priority:
+//   1. Explicit shared library path (`library_path` / `DISTRIBUTOR_LIBRARY_PATH`)
+//   2. Explicit offline SDK directory (`sdk_dir` / `DISTRIBUTOR_SDK_DIR`)
+//   3. Opt-in local build (`local_build: true` / `DISTRIBUTOR_LOCAL_BUILD=1`
+//      or `build_from_source: true` / `DISTRIBUTOR_BUILD_FROM_SOURCE=1`)
+//   4. Default: prebuilt SDK archive from GitHub Releases pinned by SHA-256 in
+//      `DISTRIBUTOR_SDK.json` (cached in `outputDirectoryShared`).
 import 'dart:convert';
 import 'dart:io';
 
@@ -34,7 +42,7 @@ Future<void> main(List<String> args) async {
     final defines = input.userDefines;
     final env = Platform.environment;
 
-    // 1. Explicit prebuilt shared library override (development / CI).
+    // 1. Explicit prebuilt shared library override (development / CI / offline).
     final explicitLib =
         _define(defines, env, 'library_path', 'DISTRIBUTOR_LIBRARY_PATH');
     if (explicitLib != null) {
@@ -46,36 +54,43 @@ Future<void> main(List<String> args) async {
       return;
     }
 
-    // 2. Explicit installed SDK prefix override (offline consumer / CI).
+    // 2. Explicit pre-extracted SDK prefix override (offline consumer / CI).
     final sdkDir = _define(defines, env, 'sdk_dir', 'DISTRIBUTOR_SDK_DIR');
     if (sdkDir != null) {
       final lib = _findInSdkPrefix(Directory(sdkDir), targetOS);
       if (lib == null) {
-        throw StateError('No libdistributor library found under SDK dir: $sdkDir');
+        throw StateError(
+          'No libdistributor library found under SDK dir: $sdkDir',
+        );
       }
       _emitAsset(input, output, lib);
       return;
     }
 
-    // 3. Monorepo in-tree build detection (release preferred, then debug).
+    // 3. Opt-in local build (monorepo build tree or CMake + vcpkg from source).
     final repoRoot = Directory(p.normalize(p.join(packageRoot.path, '..', '..')));
-    if (_looksLikeMonorepo(repoRoot)) {
-      for (final buildType in const ['release', 'debug']) {
-        final buildDir = Directory(
-          p.join(repoRoot.path, 'build', '$targetKey-$buildType'),
-        );
-        final lib = _findInBuildTree(buildDir, targetOS);
-        if (lib != null) {
-          _emitAsset(input, output, lib);
-          return;
+    final forceSourceBuild = _defineBool(
+      defines,
+      env,
+      'build_from_source',
+      'DISTRIBUTOR_BUILD_FROM_SOURCE',
+    );
+    final localBuild =
+        forceSourceBuild ||
+        _defineBool(defines, env, 'local_build', 'DISTRIBUTOR_LOCAL_BUILD');
+    if (localBuild) {
+      if (!forceSourceBuild && _looksLikeMonorepo(repoRoot)) {
+        for (final buildType in const ['release', 'debug']) {
+          final buildDir = Directory(
+            p.join(repoRoot.path, 'build', '$targetKey-$buildType'),
+          );
+          final lib = _findInBuildTree(buildDir, targetOS);
+          if (lib != null) {
+            _emitAsset(input, output, lib);
+            return;
+          }
         }
       }
-    }
-
-    // 4. Opt-in source build via CMake + vcpkg (builds ONLY distributor_c_api).
-    final buildFromSource =
-        _define(defines, env, 'build_from_source', 'DISTRIBUTOR_BUILD_FROM_SOURCE');
-    if (buildFromSource == 'true' || buildFromSource == '1') {
       final lib = await _buildFromSource(
         repoRoot: repoRoot,
         sharedOut: Directory.fromUri(input.outputDirectoryShared),
@@ -85,34 +100,47 @@ Future<void> main(List<String> args) async {
         defines: defines,
         env: env,
       );
-      _emitAsset(input, output, lib);
+      _emitAsset(input, output, lib, trackDependency: false);
       return;
     }
 
-    // 5. Official prebuilt Distributor SDK archive (pinned in DISTRIBUTOR_SDK.json).
+    // 4. Default: official prebuilt Distributor SDK archive pinned in DISTRIBUTOR_SDK.json.
     final metaFile = File(p.join(packageRoot.path, 'DISTRIBUTOR_SDK.json'));
     if (!metaFile.existsSync()) {
       throw StateError(
-        'Missing DISTRIBUTOR_SDK.json and no local libdistributor found. '
-        'Pass DISTRIBUTOR_LIBRARY_PATH, DISTRIBUTOR_SDK_DIR, or build the native library first.',
+        'Missing DISTRIBUTOR_SDK.json and no local override configured. '
+        'Supply DISTRIBUTOR_LIBRARY_PATH, DISTRIBUTOR_SDK_DIR, or set '
+        'hooks.user_defines.${input.packageName}.local_build: true.',
       );
     }
     output.dependencies.add(metaFile.uri);
-    final meta = jsonDecode(metaFile.readAsStringSync()) as Map<String, Object?>;
+    final meta =
+        jsonDecode(metaFile.readAsStringSync()) as Map<String, Object?>;
     final lib = await _downloadPrebuiltSdk(
       meta: meta,
+      packageName: input.packageName,
       targetKey: targetKey,
       targetOS: targetOS,
       cacheRoot: Directory.fromUri(input.outputDirectoryShared),
     );
-    _emitAsset(input, output, lib);
+    _emitAsset(input, output, lib, trackDependency: false);
   });
 }
 
-void _emitAsset(BuildInput input, BuildOutputBuilder output, File library) {
+void _emitAsset(
+  BuildInput input,
+  BuildOutputBuilder output,
+  File library, {
+  bool trackDependency = true,
+}) {
   // Dereference symlinks so consumers bundle the real binary bytes.
   final resolved = File(library.resolveSymbolicLinksSync());
-  output.dependencies.add(resolved.uri);
+  if (trackDependency) {
+    output.dependencies.add(resolved.uri);
+    if (library.path != resolved.path) {
+      output.dependencies.add(library.uri);
+    }
+  }
   output.assets.code.add(
     CodeAsset(
       package: input.packageName,
@@ -134,6 +162,27 @@ String? _define(
   final e = env[envKey];
   if (e != null && e.isNotEmpty) return e;
   return null;
+}
+
+bool _defineBool(
+  HookInputUserDefines defines,
+  Map<String, String> env,
+  String key,
+  String envKey,
+) {
+  final dynamic v = defines[key];
+  if (v is bool) return v;
+  if (v is String) {
+    final lower = v.trim().toLowerCase();
+    if (lower == 'true' || lower == '1' || lower == 'yes' || lower == 'on') {
+      return true;
+    }
+    if (lower == 'false' || lower == '0' || lower == 'no' || lower == 'off') {
+      return false;
+    }
+  }
+  final e = env[envKey]?.trim().toLowerCase();
+  return e == 'true' || e == '1' || e == 'yes' || e == 'on';
 }
 
 String _targetKey(OS os, Architecture arch) {
@@ -185,13 +234,18 @@ File? _findInSdkPrefix(Directory prefix, OS os) {
     OS.linux => [
         p.join(prefix.path, 'lib', 'libdistributor.so.1'),
         p.join(prefix.path, 'lib', 'libdistributor.so'),
+        p.join(prefix.path, 'libdistributor.so.1'),
+        p.join(prefix.path, 'libdistributor.so'),
       ],
     OS.macOS => [
         p.join(prefix.path, 'lib', 'libdistributor.1.dylib'),
         p.join(prefix.path, 'lib', 'libdistributor.dylib'),
+        p.join(prefix.path, 'libdistributor.1.dylib'),
+        p.join(prefix.path, 'libdistributor.dylib'),
       ],
     OS.windows => [
         p.join(prefix.path, 'bin', 'distributor.dll'),
+        p.join(prefix.path, 'distributor.dll'),
       ],
     _ => const <String>[],
   };
@@ -212,11 +266,15 @@ Future<File> _buildFromSource({
   required Map<String, String> env,
 }) async {
   if (!_looksLikeMonorepo(repoRoot)) {
-    throw StateError('build_from_source requires a Distributor source checkout.');
+    throw StateError(
+      'local_build / build_from_source requires a Distributor source checkout.',
+    );
   }
   final vcpkgRoot = _define(defines, env, 'vcpkg_root', 'VCPKG_ROOT');
   if (vcpkgRoot == null) {
-    throw StateError('build_from_source requires VCPKG_ROOT or vcpkg_root user-define.');
+    throw StateError(
+      'Building from source requires VCPKG_ROOT or hooks.user_defines.<pkg>.vcpkg_root.',
+    );
   }
   final archSlug = arch == Architecture.arm64 ? 'arm64' : 'x64';
   final osTriplet = switch (targetOS) {
@@ -230,9 +288,12 @@ Future<File> _buildFromSource({
   final installRoot = Directory(p.join(sharedOut.path, 'vcpkg_installed'));
 
   final configure = await Process.run('cmake', [
-    '-S', repoRoot.path,
-    '-B', buildDir.path,
-    '-G', 'Ninja',
+    '-S',
+    repoRoot.path,
+    '-B',
+    buildDir.path,
+    '-G',
+    'Ninja',
     '-DCMAKE_BUILD_TYPE=Release',
     '-DDISTRIBUTOR_BUILD_CLI=OFF',
     '-DDISTRIBUTOR_BUILD_TESTS=OFF',
@@ -241,24 +302,33 @@ Future<File> _buildFromSource({
     '-DVCPKG_INSTALLED_DIR=${installRoot.path}',
   ]);
   if (configure.exitCode != 0) {
-    throw StateError('CMake configure failed:\n${configure.stdout}\n${configure.stderr}');
+    throw StateError(
+      'CMake configure failed:\n${configure.stdout}\n${configure.stderr}',
+    );
   }
-  final build = await Process.run('cmake', [
-    '--build', buildDir.path,
-    '--target', 'distributor_c_api',
+  final buildResult = await Process.run('cmake', [
+    '--build',
+    buildDir.path,
+    '--target',
+    'distributor_c_api',
   ]);
-  if (build.exitCode != 0) {
-    throw StateError('CMake build failed:\n${build.stdout}\n${build.stderr}');
+  if (buildResult.exitCode != 0) {
+    throw StateError(
+      'CMake build failed:\n${buildResult.stdout}\n${buildResult.stderr}',
+    );
   }
   final lib = _findInBuildTree(buildDir, targetOS);
   if (lib == null) {
-    throw StateError('distributor_c_api built but library was not found in ${buildDir.path}');
+    throw StateError(
+      'distributor_c_api built but library was not found in ${buildDir.path}',
+    );
   }
   return lib;
 }
 
 Future<File> _downloadPrebuiltSdk({
   required Map<String, Object?> meta,
+  required String packageName,
   required String targetKey,
   required OS targetOS,
   required Directory cacheRoot,
@@ -268,67 +338,89 @@ Future<File> _downloadPrebuiltSdk({
   final targets = meta['targets'] as Map<String, Object?>;
   final target = targets[targetKey] as Map<String, Object?>?;
   if (target == null) {
-    throw UnsupportedError('No prebuilt Distributor SDK target for $targetKey');
+    throw UnsupportedError(
+      'No prebuilt Distributor SDK target for $targetKey. '
+      'Supported targets: ${targets.keys.join(', ')}. '
+      'Pass DISTRIBUTOR_LIBRARY_PATH, DISTRIBUTOR_SDK_DIR, or enable '
+      'hooks.user_defines.$packageName.local_build: true.',
+    );
   }
   final archiveName = target['archive'] as String;
-  final relLib = target['libraryRelativePath'] as String;
-  final expectedArchiveSha = (target['archiveSha256'] as String).toLowerCase();
+  final relLib = _sanitizeArchiveEntryPath(
+    target['libraryRelativePath'] as String,
+  );
+  final expectedArchiveSha =
+      (target['archiveSha256'] as String).toLowerCase();
   final expectedLibSha = (target['librarySha256'] as String).toLowerCase();
   if (expectedArchiveSha.isEmpty || expectedLibSha.isEmpty) {
     throw StateError(
       'DISTRIBUTOR_SDK.json for $targetKey does not have published SHA-256 pins yet. '
-      'Build the native library locally (`cmake --preset $targetKey-release`) or pass '
-      'DISTRIBUTOR_LIBRARY_PATH / DISTRIBUTOR_SDK_DIR.',
+      'Pass DISTRIBUTOR_LIBRARY_PATH, DISTRIBUTOR_SDK_DIR, or set '
+      'hooks.user_defines.$packageName.local_build: true.',
     );
   }
 
-  final targetCache = Directory(p.join(cacheRoot.path, 'distributor-sdk-$version-$targetKey'));
+  final targetCache =
+      Directory(p.join(cacheRoot.path, 'distributor-sdk-$version-$targetKey'));
   final stagedLib = File(p.join(targetCache.path, p.basename(relLib)));
-  if (stagedLib.existsSync() && _sha256File(stagedLib) == expectedLibSha) {
+  if (stagedLib.existsSync() && await _sha256File(stagedLib) == expectedLibSha) {
     return stagedLib;
   }
 
   targetCache.createSync(recursive: true);
   final archiveFile = File(p.join(targetCache.path, archiveName));
-  if (!archiveFile.existsSync() || _sha256File(archiveFile) != expectedArchiveSha) {
+  if (!archiveFile.existsSync() ||
+      await _sha256File(archiveFile) != expectedArchiveSha) {
     final uri = Uri.parse('$baseUrl/$archiveName');
-    final client = HttpClient();
-    try {
-      final req = await client.getUrl(uri);
-      final res = await req.close();
-      if (res.statusCode != 200) {
-        throw StateError('Failed to download $uri (HTTP ${res.statusCode})');
-      }
-      final sink = archiveFile.openWrite();
-      await res.pipe(sink);
-    } finally {
-      client.close();
-    }
-    final actual = _sha256File(archiveFile);
+    await _downloadFile(
+      uri: uri,
+      destination: archiveFile,
+      userAgent: '$packageName-native-assets-hook/$version',
+    );
+    final actual = await _sha256File(archiveFile);
     if (actual != expectedArchiveSha) {
-      archiveFile.deleteSync();
+      if (archiveFile.existsSync()) archiveFile.deleteSync();
       throw StateError(
-        'Downloaded SDK archive SHA-256 mismatch: expected $expectedArchiveSha, got $actual',
+        'Downloaded SDK archive SHA-256 mismatch for $archiveName: '
+        'expected $expectedArchiveSha, got $actual',
       );
     }
   }
 
-  final bytes = archiveFile.readAsBytesSync();
+  final bytes = await archiveFile.readAsBytes();
   final Archive archive = archiveName.endsWith('.zip')
       ? ZipDecoder().decodeBytes(bytes)
       : TarDecoder().decodeBytes(GZipDecoder().decodeBytes(bytes));
 
   for (final entry in archive.files) {
     if (!entry.isFile) continue;
-    final normalized = entry.name.replaceAll('\\', '/');
-    if (normalized.endsWith('/$relLib') || normalized == relLib) {
-      stagedLib.writeAsBytesSync(entry.content as List<int>, flush: true);
-      final actual = _sha256File(stagedLib);
-      if (actual != expectedLibSha) {
-        stagedLib.deleteSync();
-        throw StateError(
-          'Extracted library SHA-256 mismatch: expected $expectedLibSha, got $actual',
-        );
+    final normalized = _sanitizeArchiveEntryPath(entry.name);
+    if (normalized == relLib || normalized.endsWith('/$relLib')) {
+      final tmpLib = File('${stagedLib.path}.part.$pid');
+      try {
+        await tmpLib.writeAsBytes(entry.content as List<int>, flush: true);
+        final actual = await _sha256File(tmpLib);
+        if (actual != expectedLibSha) {
+          throw StateError(
+            'Extracted library SHA-256 mismatch for $relLib: '
+            'expected $expectedLibSha, got $actual',
+          );
+        }
+        if (targetOS != OS.windows && !Platform.isWindows) {
+          Process.runSync('chmod', ['0755', tmpLib.path]);
+        }
+        if (stagedLib.existsSync()) {
+          stagedLib.deleteSync();
+        }
+        tmpLib.renameSync(stagedLib.path);
+      } finally {
+        if (tmpLib.existsSync()) {
+          tmpLib.deleteSync();
+        }
+      }
+      // Clean up the downloaded archive once the verified library is staged.
+      if (archiveFile.existsSync()) {
+        archiveFile.deleteSync();
       }
       return stagedLib;
     }
@@ -336,4 +428,63 @@ Future<File> _downloadPrebuiltSdk({
   throw StateError('Library $relLib not found inside $archiveName');
 }
 
-String _sha256File(File file) => sha256.convert(file.readAsBytesSync()).toString().toLowerCase();
+Future<void> _downloadFile({
+  required Uri uri,
+  required File destination,
+  required String userAgent,
+}) async {
+  final partFile = File('${destination.path}.part.$pid');
+  final client = HttpClient()
+    ..userAgent = userAgent
+    ..connectionTimeout = const Duration(seconds: 30)
+    ..findProxy = HttpClient.findProxyFromEnvironment;
+  try {
+    final req = await client.getUrl(uri);
+    final res = await req.close();
+    if (res.statusCode != HttpStatus.ok) {
+      await res.drain<void>();
+      throw StateError('Failed to download $uri (HTTP ${res.statusCode})');
+    }
+    final sink = partFile.openWrite();
+    try {
+      await res.pipe(sink);
+    } catch (_) {
+      await sink.close();
+      rethrow;
+    }
+    if (destination.existsSync()) {
+      destination.deleteSync();
+    }
+    partFile.renameSync(destination.path);
+  } catch (_) {
+    if (partFile.existsSync()) {
+      partFile.deleteSync();
+    }
+    rethrow;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+String _sanitizeArchiveEntryPath(String rawName) {
+  var normalized = rawName.replaceAll('\\', '/');
+  while (normalized.startsWith('./')) {
+    normalized = normalized.substring(2);
+  }
+  if (normalized.isEmpty ||
+      normalized.startsWith('/') ||
+      RegExp(r'^[A-Za-z]:').hasMatch(normalized)) {
+    throw StateError('Refusing unsafe archive entry path: $rawName');
+  }
+  for (final segment in normalized.split('/')) {
+    if (segment == '..') {
+      throw StateError('Refusing path traversal archive entry: $rawName');
+    }
+  }
+  return normalized;
+}
+
+Future<String> _sha256File(File file) async {
+  final digest = await sha256.bind(file.openRead()).first;
+  return digest.toString().toLowerCase();
+}

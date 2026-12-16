@@ -43,7 +43,7 @@ Result<> write_secret_key(const std::filesystem::path& path, const NamedSecretKe
     DIST_ASSIGN(fs::File file, fs::File::open(path, fs::File::Mode::write_new));
     DIST_TRY(fs::set_permissions(path, 0600));
     DIST_TRY(file.write_all(std::as_bytes(std::span(content))));
-    std::fill(content.begin(), content.end(), '\0');
+    crypto::secure_zero(content.data(), content.size());
     DIST_TRY(file.sync());
     return file.close();
 }
@@ -51,7 +51,7 @@ Result<> write_secret_key(const std::filesystem::path& path, const NamedSecretKe
 Result<NamedSecretKey> read_secret_key(const std::filesystem::path& path) {
     DIST_ASSIGN(std::string text, fs::read_file(path, 64 * 1024));
     DIST_ASSIGN(const json j, parse_json(text, "secret key file"));
-    std::fill(text.begin(), text.end(), '\0');
+    crypto::secure_zero(text.data(), text.size());
     DIST_ASSIGN(const std::string type, get_string(j, "type", "secret key file"));
     if (type != "distributor-ed25519-secret") {
         return fail(Errc::invalid_argument, fs::to_utf8(path) + " is not a Distributor secret key");
@@ -59,7 +59,7 @@ Result<NamedSecretKey> read_secret_key(const std::filesystem::path& path) {
     DIST_ASSIGN(const std::string seed_b64, get_string(j, "seed", "secret key file"));
     DIST_ASSIGN(auto seed, crypto::unbase64(seed_b64));
     auto key = crypto::SecretKey::from_bytes(seed);
-    std::fill(seed.begin(), seed.end(), std::uint8_t{0});
+    crypto::secure_zero(seed.data(), seed.size());
     if (!key) return std::unexpected(key.error());
     NamedSecretKey out{j.value("role", std::string("release")), std::move(*key)};
     if (const auto id = j.find("key_id"); id != j.end() && id->is_string() &&

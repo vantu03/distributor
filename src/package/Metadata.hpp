@@ -97,6 +97,59 @@ struct ReleaseIndexExpectations {
 [[nodiscard]] Result<ReleaseIndex> verify_release_index(const Root& root, std::string_view envelope_json,
                                                         const ReleaseIndexExpectations& expect);
 
+// Simple static-server manifest.json format:
+//   {
+//     "format_version": 1,
+//     "app_id": "com.example.app",
+//     "channel": "stable",
+//     "version": "1.2.0",
+//     "published": "...",
+//     "notes": "...",
+//     "platforms": {
+//       "linux-x64": { "download_url": "...", "sha256": "...", "size": 1234, "signature": "...", "key_id": "..." },
+//       "ios":       { "download_url": "...", "sha256": "", "size": 0, "signature": "...", "in_app_install": false }
+//     }
+//   }
+inline constexpr int server_manifest_format_version = 1;
+
+struct ServerManifestPlatform {
+    std::string download_url;
+    std::string sha256;          // 64-char lowercase hex (required when in_app_install is true)
+    std::uint64_t size = 0;      // bytes (0 allowed for external/non-installer links)
+    std::string signature;       // base64 Ed25519 signature over canonical message
+    std::string key_id;          // optional lowercase hex SHA-256 of signing public key
+    bool in_app_install = true;  // false for mobile/web/external-only targets
+};
+
+struct ServerManifest {
+    int format_version = server_manifest_format_version;
+    std::string app_id;
+    std::string channel = "stable";
+    Version version;
+    std::int64_t published = 0;
+    std::int64_t expires = 0;  // optional (0 = no expiry)
+    bool mandatory = false;
+    std::string notes;
+    std::string notes_url;
+    std::string min_app_version;
+    std::string min_os_version;
+    std::map<std::string, ServerManifestPlatform> platforms;
+};
+
+[[nodiscard]] std::string server_manifest_signing_message(std::string_view app_id, const Version& version,
+                                                          std::string_view platform_key,
+                                                          const ServerManifestPlatform& entry);
+void sign_server_manifest_platform(const ServerManifest& manifest, std::string_view platform_key,
+                                   ServerManifestPlatform& entry, const crypto::SecretKey& release_key);
+[[nodiscard]] Result<> verify_server_manifest_platform(const ServerManifest& manifest, std::string_view platform_key,
+                                                       const ServerManifestPlatform& entry, const Root& root);
+[[nodiscard]] Result<> verify_server_manifest_platform_with_key(const ServerManifest& manifest,
+                                                                std::string_view platform_key,
+                                                                const ServerManifestPlatform& entry,
+                                                                const crypto::PublicKey& public_key);
+[[nodiscard]] std::string serialize_server_manifest(const ServerManifest& manifest);
+[[nodiscard]] Result<ServerManifest> parse_server_manifest(std::string_view json_text);
+
 [[nodiscard]] bool is_valid_app_id(std::string_view id) noexcept;
 [[nodiscard]] bool is_valid_channel(std::string_view channel) noexcept;
 [[nodiscard]] bool is_hex_sha256(std::string_view s) noexcept;

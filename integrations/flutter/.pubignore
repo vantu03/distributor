@@ -1,0 +1,9 @@
+.dart_tool/
+blobs/
+build/
+pubspec.lock
+example/.dart_tool/
+example/build/
+example/pubspec.lock
+*.log
+*.tmp

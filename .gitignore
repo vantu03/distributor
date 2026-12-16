@@ -1,9 +1,11 @@
 build/
 dist/
+integrations/flutter/blobs/
 keys/*.key
 *.key
 .dart_tool/
 bindings/dart/pubspec.lock
 integrations/flutter/pubspec.lock
+integrations/flutter/example/pubspec.lock
 .DS_Store
 compile_commands.json

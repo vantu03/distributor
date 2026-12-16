@@ -69,19 +69,45 @@ TEST_CASE("untrusted parsers survive 2000 deterministic fuzz mutations without c
         R"({"_type":"manifest","format_version":1,"app":{"id":"com.example.fuzz","name":"F","version":"1.0.0"},)"
         R"("platform":{"os":"linux","arch":"x64"},"entry":"app","files":[{"path":"app","type":"file","mode":493,"size":1,"sha256":")" +
         std::string(64, '0') + R"("}]})";
+    const std::string seed_release =
+        R"({"_type":"release","spec_version":1,"version":2,"expires":"2030-01-01T00:00:00Z","published":"2026-01-01T00:00:00Z",)"
+        R"("app_id":"com.example.fuzz","channel":"stable","releases":[{"version":"1.1.0","mandatory":false,"published":"2026-01-01T00:00:00Z",)"
+        R"("artifacts":[{"os":"linux","arch":"x64","kind":"full","url":"packages/a.distpkg","size":10,"sha256":")" +
+        std::string(64, 'a') + R"("}]}]})";
+    const std::string seed_delta =
+        R"({"_type":"delta","format_version":1,"app":{"id":"com.example.fuzz","name":"F","version":"1.1.0"},"from_version":"1.0.0",)"
+        R"("platform":{"os":"linux","arch":"x64"},"entry":"app","created":"2026-01-01T00:00:00Z","entries":[)"
+        R"({"path":"app","op":"patch","mode":493,"source_path":"app","source_size":10,"source_sha256":")" +
+        std::string(64, 'b') + R"(","size":12,"sha256":")" + std::string(64, 'c') + R"(","patch_size":4}]})";
+    const std::string seed_server_manifest =
+        R"({"format_version":1,"app_id":"com.example.fuzz","channel":"stable","version":"1.2.0","platforms":)"
+        R"({"linux-x64":{"download_url":"packages/app.distpkg","sha256":")" +
+        std::string(64, 'd') + R"(","size":100,"signature":"AAAA","in_app_install":true}}})";
     const std::string seed_state = core::serialize_state(
         core::InstallState{"com.example.fuzz", "F", "stable", "linux", "x64", "app", "app", "", "distributor", "1.0.0",
-                           "1.0.0", std::nullopt, std::nullopt, {}, 0, 1, 0, 0, ""});
+                           "1.0.0", std::nullopt, std::nullopt, {}, 0, 1, 0, 0, "", false, "", "", ""});
+    std::string seed_pe(512, '\0');
+    seed_pe[0] = 'M';
+    seed_pe[1] = 'Z';
+    const std::uint32_t pe_off = 0x80;
+    std::memcpy(seed_pe.data() + 0x3c, &pe_off, 4);
+    std::memcpy(seed_pe.data() + pe_off, "PE\0\0", 4);
+    const std::uint16_t pe_magic = 0x20b;
+    std::memcpy(seed_pe.data() + pe_off + 24, &pe_magic, 2);
 
     std::mt19937 rng(0xD157B007u);
     for (int i = 0; i < 500; ++i) {
         (void)package::parse_envelope(mutate(seed_env, rng));
         (void)package::parse_root(mutate(seed_root, rng));
-        (void)package::parse_release_index(mutate(seed_manifest, rng));
+        (void)package::parse_release_index(mutate(seed_release, rng));
         (void)package::parse_manifest(mutate(seed_manifest, rng));
-        (void)package::parse_delta_manifest(mutate(seed_manifest, rng));
+        (void)package::parse_delta_manifest(mutate(seed_delta, rng));
+        (void)package::parse_server_manifest(mutate(seed_server_manifest, rng));
         (void)core::parse_state(mutate(seed_state, rng));
         (void)Version::parse(mutate("1.2.3-alpha.1+build.42", rng));
+
+        const std::string mut_pe = mutate(seed_pe, rng);
+        (void)package::pe_certificate_table_offset(std::as_bytes(std::span(mut_pe)), mut_pe.size() + (rng() % 4096));
 
         std::string raw(rng() % 2048, '\0');
         for (char& c : raw) c = static_cast<char>(rng() & 0xff);

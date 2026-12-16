@@ -9,19 +9,27 @@
     1.root.json                Chained root rotation history (1 -> 2 -> ...)
     2.root.json
   release.<channel>.json       Signed per-channel release index (DSSE)
+  manifest.json                Signed per-OS/arch static manifest (version, download_url, sha256, signature)
   packages/
     <app>-<ver>-<os>-<arch>-full.distpkg
     <app>-<ver>-from-<old>-<os>-<arch>.distdelta
 ```
 
 Publishing writes artifacts first, verifies their SHA-256 digests, writes root
-history second, and updates `release.<channel>.json` last so clients never see
-an incomplete release.
+history second, and updates `release.<channel>.json` and `manifest.json` last so
+clients never see an incomplete release. Applications that manage their own
+custom backend API can skip Distributor's JSON feeds entirely and pass typed
+release parameters directly into `distributor_evaluate_update()`.
 
 ## Client Verification Sequence (`UpdateClient::check`)
 
-1. Refuse self-update if `install.json` marks `install_kind != "distributor"`
-   (e.g. `deb`, `rpm`, or store-managed installs).
+1. Determine `in_app_install_supported`: `true` only for native
+   `install_kind == "distributor"` installs on matching desktop OS/arch; `false`
+   for externally managed installs (`deb`, `rpm`, stores), check-only mode, or
+   unsupported platforms (`ios`, `android`, `web`). Version checks **still run**
+   when `in_app_install_supported == false` so the caller receives `has_update`,
+   `latest_version`, and `download_url` as plain data (never auto-navigating);
+   `download()`, `apply()`, and `uninstall()` return `Errc::unsupported`.
 2. Load trusted `trust/root.json`. Probe `root/<v+1>.root.json` sequentially;
    each step must satisfy threshold signatures from both old and new root keys
    and preserve `app_id`. Persist each verified rotation atomically.

@@ -1,11 +1,24 @@
-name: distributor_flutter_sdk
+name: distributor_flutter
 description: >-
-  Thin, headless Flutter integration for the Distributor native update engine
-  and unified cross-platform distribution providers (Desktop, App Store,
-  Google Play, Microsoft/Mac Store, Web). Does not conflict with legacy
-  distributor_flutter.
-version: 0.1.0
-publish_to: none
+  Headless native app updater and cross-platform distribution SDK for Flutter
+  (Windows, macOS, Linux in-app updates & rollback; check-only on iOS, Android,
+  Web).
+version: 1.0.3
+
+topics:
+  - auto-update
+  - updater
+  - desktop
+  - ffi
+  - native-assets
+
+platforms:
+  android:
+  ios:
+  linux:
+  macos:
+  web:
+  windows:
 
 environment:
   sdk: ^3.14.0
@@ -14,8 +27,12 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  distributor:
-    path: ../../bindings/dart
+  archive: '>=3.6.1 <5.0.0'
+  code_assets: ^2.2.0
+  crypto: ^3.0.8
+  ffi: ^2.2.0
+  hooks: ^2.2.0
+  path: ^1.9.1
 
 dev_dependencies:
   flutter_test:

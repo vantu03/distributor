@@ -470,30 +470,51 @@ Result<> download(const Request& request, const std::filesystem::path& destinati
             DIST_TRY(out.truncate(0));
             offset = 0;
         }
-        if (expected_size != 0 && offset == expected_size) return {};
-        DIST_TRY(out.seek(offset));
-        bool reset = false;
-        std::uint64_t done = offset;
-        DIST_ASSIGN(const long status,
-                    detail::winhttp_stream(
-                        request, offset, expected_size == 0 ? 0 : expected_size - offset,
-                        [&](std::span<const std::byte> data, long st) -> Result<> {
-                            if (st == 200 && offset > 0 && !reset) {
-                                DIST_TRY(out.truncate(0));
-                                DIST_TRY(out.seek(0));
-                                done = 0;
-                                reset = true;
-                            }
-                            if (st != 200 && st != 206) return {};
-                            DIST_TRY(out.write_all(data));
-                            done += data.size();
-                            if (progress) progress(done, expected_size);
-                            return {};
-                        },
-                        cancel));
-        DIST_TRY(out.sync());
-        if (status == 200 || status == 206) return out.close();
-        return fail(Errc::http_status, std::format("HTTP {} for {}", status, request.url), status);
+        if (expected_size != 0 && offset == expected_size) {
+            if (progress) progress(offset, expected_size);
+            return {};
+        }
+        for (int restart = 0; restart < 2; ++restart) {
+            DIST_TRY(out.seek(offset));
+            bool reset = false;
+            std::uint64_t done = offset;
+            auto status = detail::winhttp_stream(
+                request, offset, expected_size,
+                [&](std::span<const std::byte> data, long st) -> Result<> {
+                    if (st == 200 && offset > 0 && !reset) {
+                        DIST_TRY(out.truncate(0));
+                        DIST_TRY(out.seek(0));
+                        done = 0;
+                        reset = true;
+                    }
+                    if (st != 200 && st != 206) return {};
+                    DIST_TRY(out.write_all(data));
+                    done += data.size();
+                    if (progress) progress(done, expected_size);
+                    return {};
+                },
+                cancel);
+            if (!status) {
+                DIST_TRY(out.sync());
+                return std::unexpected(status.error());
+            }
+            if (*status == 200 || *status == 206) {
+                DIST_TRY(out.sync());
+                if (expected_size != 0 && done < expected_size) {
+                    return fail(Errc::network,
+                                std::format("short download: {} of {} bytes for {}", done, expected_size, request.url));
+                }
+                return out.close();
+            }
+            if (*status == 416) {
+                DIST_TRY(out.truncate(0));
+                offset = 0;
+                continue;
+            }
+            DIST_TRY(out.sync());
+            return fail(Errc::http_status, std::format("HTTP {} for {}", *status, request.url), *status);
+        }
+        return fail(Errc::network, "server does not honour range requests consistently: " + request.url);
     });
 #else
     (void)retry;

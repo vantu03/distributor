@@ -95,16 +95,75 @@ typedef void (*distributor_progress_fn)(void* user_data, uint64_t done, uint64_t
 /* Called exactly once when an asynchronous operation finishes. */
 typedef void (*distributor_complete_fn)(void* user_data, distributor_status status, const char* error_message);
 
+typedef struct distributor_http_header {
+    const char* name;
+    const char* value;
+} distributor_http_header;
+
 typedef struct distributor_context_options {
     uint32_t struct_size;
-    const char* install_root;      /* NULL: discover from the running executable */
-    const char* source_url;        /* NULL: repository URL recorded at install time */
-    const char* channel;           /* NULL: installed channel */
-    int32_t allow_insecure_http;   /* plain http:// to non-loopback hosts (testing only) */
+    const char* install_root;            /* NULL: discover from the running executable */
+    const char* source_url;              /* NULL: repository URL recorded at install time (or feed URL) */
+    const char* channel;                 /* NULL: installed channel */
+    int32_t allow_insecure_http;         /* plain http:// to non-loopback hosts (testing only) */
     distributor_log_fn log_callback;
     void* log_user_data;
-    int32_t log_level;             /* minimum DISTRIBUTOR_LOG_* level */
+    int32_t log_level;                   /* minimum DISTRIBUTOR_LOG_* level */
+    /* Optional check-only / custom-backend mode fields: */
+    const char* app_id;                  /* NULL unless running check-only */
+    const char* current_version;         /* NULL unless running check-only */
+    const char* trusted_root_metadata;   /* optional root.json envelope for check-only verification */
+    const char* trusted_public_key_b64;  /* optional Ed25519 pubkey for signature verification */
+    int32_t require_os_signature;        /* 1: enforce OS code signature (codesign / WinVerifyTrust) on update */
+    const char* platform;                /* NULL: host OS ("linux","windows","macos","ios","android","web") */
+    const char* arch;                    /* NULL: host arch ("x64","arm64") */
+    const char* auth_token;              /* optional Bearer token */
+    const distributor_http_header* headers;
+    size_t header_count;
+    int32_t auto_update;                 /* default 0 (OFF); Distributor never auto-updates on its own */
 } distributor_context_options;
+
+typedef struct distributor_check_options {
+    uint32_t struct_size;
+    const char* feed_url;                /* NULL: use context/install source_url */
+    const char* current_version;         /* NULL: use installed/context version */
+    const char* channel;                 /* NULL: use installed/context channel */
+    const char* platform;                /* NULL: host OS ("linux","windows","macos","ios","android","web") */
+    const char* arch;                    /* NULL: host arch ("x64","arm64") */
+    const char* auth_token;              /* optional Bearer token for authenticated feeds */
+    const distributor_http_header* headers;
+    size_t header_count;
+    int32_t auto_update;                 /* default 0 (OFF); check never triggers download/apply */
+    int32_t allow_insecure_http;         /* -1: inherit context; 0/1: override */
+} distributor_check_options;
+
+/* Typed release parameters passed directly by an application that calls its
+ * own backend API (no Distributor JSON format required). */
+typedef struct distributor_remote_release {
+    uint32_t struct_size;
+    const char* version;                 /* required SemVer string from caller's backend API */
+    const char* download_url;            /* artifact URL or external URL (data only) */
+    const char* sha256;                  /* 64-char hex SHA-256 (required for in-app install) */
+    const char* signature;               /* optional base64 Ed25519 signature */
+    const char* key_id;                  /* optional hex SHA-256 key_id */
+    uint64_t download_size;              /* optional byte size (0 if unknown) */
+    const char* notes;
+    const char* notes_url;
+    int32_t mandatory;
+    const char* min_app_version;
+    const char* min_os_version;
+    const char* current_version;         /* NULL: use installed/context version */
+    const char* platform;                /* NULL: host OS */
+    const char* arch;                    /* NULL: host arch */
+    int32_t in_app_install_supported;    /* -1: auto-detect; 0: check-only; 1: installable */
+    const char* auth_token;              /* optional Bearer token for subsequent download */
+    const distributor_http_header* headers;
+    size_t header_count;
+    const char* delta_url;               /* optional .distdelta URL (falls back to full download_url on failure) */
+    const char* delta_sha256;            /* 64-char hex SHA-256 of delta_url */
+    uint64_t delta_size;                 /* optional delta byte size (0 if unknown) */
+    const char* delta_from_version;      /* optional source version (NULL: current installed version) */
+} distributor_remote_release;
 
 typedef struct distributor_install_info {
     uint32_t struct_size;
@@ -121,17 +180,38 @@ typedef struct distributor_install_info {
     char* last_error;        /* last recovery message, may be empty */
     int32_t in_trial;        /* the running version has not been marked healthy yet */
     int32_t self_update_supported;
+    char* install_kind;      /* "distributor", "deb", "rpm", "check_only", etc. */
+    int32_t auto_update;     /* 0 (OFF) by default; callers decide when to check/update */
+    char* cli_name;          /* optional installed CLI command name (empty if none) */
+    char* cli_bin_dir;       /* optional <install_root>/bin directory containing CLI shim (empty if none) */
 } distributor_install_info;
 
 typedef struct distributor_update_info {
     uint32_t struct_size;
-    int32_t available;
+    int32_t available;               /* 1 when a newer version exists (has_update) */
     int32_t mandatory;
     char* version;
     char* notes;
     char* notes_url;
     uint64_t download_size;
+    char* download_url;              /* resolved URL (data only; Distributor never opens links) */
+    char* current_version;           /* currently installed version */
+    int32_t in_app_install_supported; /* 1: download/apply supported; 0: check-only / external */
+    int32_t using_delta;              /* 1 when a matching .distdelta patch will be attempted first */
 } distributor_update_info;
+
+typedef struct distributor_user_paths {
+    uint32_t struct_size;
+    char* data_dir;    /* per-user data (e.g. sqlite DB, projects); never inside install_root */
+    char* config_dir;  /* per-user configuration */
+    char* cache_dir;   /* per-user cache */
+} distributor_user_paths;
+
+typedef struct distributor_uninstall_options {
+    uint32_t struct_size;
+    int32_t remove_desktop_integration; /* default 1 */
+    uint32_t exit_timeout_seconds;      /* 0: default (120 s) */
+} distributor_uninstall_options;
 
 typedef struct distributor_apply_options {
     uint32_t struct_size;
@@ -175,7 +255,19 @@ DISTRIBUTOR_API void distributor_update_info_free(distributor_update_info* info)
  * protection before reporting an update. The result is also remembered by the
  * context for distributor_download(). */
 DISTRIBUTOR_API distributor_status distributor_check(distributor_context* context, distributor_update_info* out_info);
-/* Result of the most recent successful check. */
+DISTRIBUTOR_API void distributor_check_options_init(distributor_check_options* options);
+DISTRIBUTOR_API distributor_status distributor_check_with_options(distributor_context* context,
+                                                                  const distributor_check_options* options,
+                                                                  distributor_update_info* out_info);
+/* Evaluates typed release parameters obtained from the calling application's
+ * own backend API (no Distributor JSON format required). Verifies version
+ * ordering, blocklist, optional signature and platform install capability, and
+ * remembers the result on the context for distributor_download(). */
+DISTRIBUTOR_API void distributor_remote_release_init(distributor_remote_release* release);
+DISTRIBUTOR_API distributor_status distributor_evaluate_update(distributor_context* context,
+                                                               const distributor_remote_release* release,
+                                                               distributor_update_info* out_info);
+/* Result of the most recent successful check or evaluate_update. */
 DISTRIBUTOR_API distributor_status distributor_get_update_info(distributor_context* context,
                                                                distributor_update_info* out_info);
 
@@ -186,6 +278,11 @@ DISTRIBUTOR_API distributor_status distributor_download(distributor_context* con
 DISTRIBUTOR_API distributor_status distributor_check_async(distributor_context* context,
                                                            distributor_complete_fn on_complete, void* user_data,
                                                            distributor_operation** out_operation);
+DISTRIBUTOR_API distributor_status distributor_check_async_with_options(distributor_context* context,
+                                                                        const distributor_check_options* options,
+                                                                        distributor_complete_fn on_complete,
+                                                                        void* user_data,
+                                                                        distributor_operation** out_operation);
 DISTRIBUTOR_API distributor_status distributor_download_async(distributor_context* context,
                                                               distributor_progress_fn progress,
                                                               distributor_complete_fn on_complete, void* user_data,
@@ -213,6 +310,32 @@ DISTRIBUTOR_API distributor_status distributor_apply(distributor_context* contex
 DISTRIBUTOR_API distributor_status distributor_mark_healthy(distributor_context* context, int32_t* out_changed);
 /* Switches back to the last known good version (effective on next launch). */
 DISTRIBUTOR_API distributor_status distributor_rollback(distributor_context* context);
+
+/* --- User Data Paths (strictly outside install_root) -------------------- */
+
+DISTRIBUTOR_API void distributor_user_paths_init(distributor_user_paths* paths);
+DISTRIBUTOR_API distributor_status distributor_get_user_paths(distributor_context* context,
+                                                              distributor_user_paths* out_paths);
+DISTRIBUTOR_API distributor_status distributor_get_user_paths_for_app(const char* app_id,
+                                                                      distributor_user_paths* out_paths);
+DISTRIBUTOR_API void distributor_user_paths_free(distributor_user_paths* paths);
+
+/* --- Auto-Update Policy (OFF by default) -------------------------------- */
+
+DISTRIBUTOR_API distributor_status distributor_get_auto_update(distributor_context* context, int32_t* out_enabled);
+DISTRIBUTOR_API distributor_status distributor_set_auto_update(distributor_context* context, int32_t enabled);
+
+/* --- Uninstaller (preserves user data by default) ----------------------- */
+
+DISTRIBUTOR_API void distributor_uninstall_options_init(distributor_uninstall_options* options);
+DISTRIBUTOR_API distributor_status distributor_uninstall(distributor_context* context,
+                                                         const distributor_uninstall_options* options);
+
+/* --- Buffered Log Polling (thread-safe for FFI/Dart callers) ------------ */
+/* Pops the oldest buffered log entry when available. Returns the full message
+ * length (> 0) if a log was popped, or 0 if the queue is empty. */
+DISTRIBUTOR_API size_t distributor_pop_log(distributor_context* context, int32_t* out_level, char* buffer,
+                                           size_t capacity);
 
 #ifdef __cplusplus
 }

@@ -33,6 +33,12 @@ void random_bytes(std::span<std::uint8_t> out) noexcept {
     ::randombytes_buf(out.data(), out.size());
 }
 
+void secure_zero(void* data, std::size_t size) noexcept {
+    if (data != nullptr && size > 0) {
+        ::sodium_memzero(data, size);
+    }
+}
+
 std::string hex(std::span<const std::uint8_t> bytes) {
     static constexpr char digits[] = "0123456789abcdef";
     std::string out;

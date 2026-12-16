@@ -102,13 +102,17 @@ std::string debian_arch(std::string_view arch) {
     return {};
 }
 
-std::string desktop_file(const LinuxPackageOptions& o) {
+std::string desktop_file(const LinuxPackageOptions& o, bool has_hicolor_icon) {
     const std::string bin = "/opt/" + o.app_id + "/" + o.entry;
     std::string s = "[Desktop Entry]\nType=Application\n";
     s += "Name=" + (o.app_name.empty() ? o.app_id : o.app_name) + "\n";
     s += "Exec=\"" + bin + "\" %U\n";
     s += "TryExec=" + bin + "\n";
-    if (!o.icon.empty()) s += "Icon=/opt/" + o.app_id + "/" + o.icon + "\n";
+    if (has_hicolor_icon) {
+        s += "Icon=" + o.app_id + "\n";
+    } else if (!o.icon.empty()) {
+        s += "Icon=/opt/" + o.app_id + "/" + o.icon + "\n";
+    }
     s += "Terminal=false\nCategories=Utility;\nStartupWMClass=" + o.app_id + "\n";
     return s;
 }
@@ -246,9 +250,25 @@ Result<LinuxPackageResult> create_deb(const LinuxPackageOptions& o, const Cancel
 
     std::uint64_t total_bytes = 0;
     for (const auto& it : items) total_bytes += it.size;
+    std::string hicolor_rel;
+    std::string hicolor_bytes;
+    if (!o.icon.empty()) {
+        const stdfs::path cand = o.input_dir / fs::from_utf8(o.icon);
+        std::error_code iec;
+        if (stdfs::is_regular_file(cand, iec)) {
+            const std::string ext = fs::to_utf8(cand.extension());
+            if (ext == ".png" || ext == ".PNG") {
+                hicolor_rel = "256x256/apps/" + o.app_id + ".png";
+                DIST_ASSIGN(hicolor_bytes, fs::read_file(cand, 16u << 20));
+            } else if (ext == ".svg" || ext == ".SVG") {
+                hicolor_rel = "scalable/apps/" + o.app_id + ".svg";
+                DIST_ASSIGN(hicolor_bytes, fs::read_file(cand, 16u << 20));
+            }
+        }
+    }
     const std::string state_json = package_manager_state(o, "deb");
-    const std::string desktop = desktop_file(o);
-    total_bytes += state_json.size() + desktop.size();
+    const std::string desktop = desktop_file(o, !hicolor_rel.empty());
+    total_bytes += state_json.size() + desktop.size() + hicolor_bytes.size();
 
     // 1. Build control.tar.gz in memory (tiny).
     const std::string pkg_name = debian_package_name(o.app_id);
@@ -324,11 +344,42 @@ Result<LinuxPackageResult> create_deb(const LinuxPackageOptions& o, const Cancel
         const std::string bin_name = fs::to_utf8(fs::from_utf8(o.entry).stem());
         DIST_TRY(add_dir("./usr"));
         DIST_TRY(add_dir("./usr/bin"));
-        DIST_TRY(tw.begin_entry({"./usr/bin/" + bin_name, tar::EntryType::symlink, 0777, 0, "/opt/" + o.app_id + "/" + o.entry}));
-        DIST_TRY(tw.end_entry());
+        if (!o.cli_entry.empty()) {
+            DIST_TRY(validate_relative_path(o.cli_entry, "linux"));
+            std::error_code cli_ec;
+            if (!stdfs::is_regular_file(o.input_dir / fs::from_utf8(o.cli_entry), cli_ec)) {
+                return fail(Errc::not_found, "deb: CLI executable not found in input: " + o.cli_entry);
+            }
+            const std::string cli_bin =
+                o.cli_name.empty() ? fs::to_utf8(fs::from_utf8(o.cli_entry).stem()) : o.cli_name;
+            if (cli_bin.empty() || cli_bin.find_first_of("/\\") != std::string::npos) {
+                return fail(Errc::invalid_argument, "deb: invalid cli_name: " + cli_bin);
+            }
+            DIST_TRY(tw.begin_entry(
+                {"./usr/bin/" + cli_bin, tar::EntryType::symlink, 0777, 0, "/opt/" + o.app_id + "/" + o.cli_entry}));
+            DIST_TRY(tw.end_entry());
+            if (bin_name != cli_bin) {
+                DIST_TRY(tw.begin_entry(
+                    {"./usr/bin/" + bin_name, tar::EntryType::symlink, 0777, 0, "/opt/" + o.app_id + "/" + o.entry}));
+                DIST_TRY(tw.end_entry());
+            }
+        } else {
+            DIST_TRY(tw.begin_entry(
+                {"./usr/bin/" + bin_name, tar::EntryType::symlink, 0777, 0, "/opt/" + o.app_id + "/" + o.entry}));
+            DIST_TRY(tw.end_entry());
+        }
         DIST_TRY(add_dir("./usr/share"));
         DIST_TRY(add_dir("./usr/share/applications"));
         DIST_TRY(add_text("./usr/share/applications/" + o.app_id + ".desktop", desktop));
+        if (!hicolor_rel.empty()) {
+            DIST_TRY(add_dir("./usr/share/icons"));
+            DIST_TRY(add_dir("./usr/share/icons/hicolor"));
+            const auto slash = hicolor_rel.find('/');
+            const std::string size_dir = hicolor_rel.substr(0, slash);
+            DIST_TRY(add_dir("./usr/share/icons/hicolor/" + size_dir));
+            DIST_TRY(add_dir("./usr/share/icons/hicolor/" + size_dir + "/apps"));
+            DIST_TRY(add_text("./usr/share/icons/hicolor/" + hicolor_rel, hicolor_bytes));
+        }
         DIST_TRY(tw.finish());
         DIST_TRY(df.sync());
         DIST_TRY(df.close());

@@ -10,10 +10,42 @@
 #include <windows.h>
 #include <winhttp.h>
 
+#include <charconv>
 #include <format>
+#include <optional>
 #include <vector>
 
 namespace distributor::net::detail {
+
+namespace {
+
+Error winhttp_error(std::string_view context, DWORD err) {
+    if (err == ERROR_WINHTTP_TIMEOUT) return {Errc::timeout, std::string(context) + ": WinHTTP timed out", static_cast<std::int64_t>(err)};
+    if (err == ERROR_WINHTTP_SECURE_FAILURE ||
+        (err >= ERROR_WINHTTP_SECURE_CERT_DATE_INVALID && err <= ERROR_WINHTTP_SECURE_CERT_WRONG_USAGE)) {
+        return {Errc::untrusted, std::string(context) + ": TLS certificate verification failed", static_cast<std::int64_t>(err)};
+    }
+    return {Errc::network, std::string(context) + ": WinHTTP error " + std::to_string(err), static_cast<std::int64_t>(err)};
+}
+
+std::optional<std::uint64_t> query_content_length(HINTERNET req) {
+    wchar_t buf[64]{};
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    if (!::WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, buf, &bytes,
+                               WINHTTP_NO_HEADER_INDEX)) {
+        return std::nullopt;
+    }
+    const std::string utf8 = fs::to_utf8(std::filesystem::path(buf));
+    std::string_view sv(utf8);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) sv.remove_suffix(1);
+    std::uint64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+    return value;
+}
+
+}  // namespace
 
 struct WinHandle {
     HINTERNET h = nullptr;
@@ -74,34 +106,52 @@ Result<long> winhttp_stream(const Request& r, std::uint64_t resume_from, std::ui
     std::wstring headers;
     if (resume_from > 0) headers += std::format(L"Range: bytes={}-\r\n", resume_from);
     for (const auto& [k, v] : r.headers) {
+        if (k.find_first_of("\r\n:") != std::string::npos || v.find_first_of("\r\n") != std::string::npos) {
+            return fail(Errc::invalid_argument, "invalid HTTP header");
+        }
         headers += fs::from_utf8(k).wstring() + L": " + fs::from_utf8(v).wstring() + L"\r\n";
     }
     if (!::WinHttpSendRequest(req.h, headers.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : headers.c_str(),
                               static_cast<DWORD>(headers.size()), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !::WinHttpReceiveResponse(req.h, nullptr)) {
-        const DWORD err = ::GetLastError();
-        if (err == ERROR_WINHTTP_TIMEOUT) return fail(Errc::timeout, "WinHTTP timed out", err);
-        if (err == ERROR_WINHTTP_SECURE_FAILURE) return fail(Errc::untrusted, "TLS certificate verification failed", err);
-        return fail(Errc::network, "WinHTTP request failed", err);
+        return std::unexpected(winhttp_error("WinHTTP request", ::GetLastError()));
     }
 
     DWORD status = 0, status_size = sizeof(status);
     ::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                           &status, &status_size, WINHTTP_NO_HEADER_INDEX);
+    const std::optional<std::uint64_t> content_length = query_content_length(req.h);
+    // When server ignores Range and returns 200, full `limit` bytes are allowed;
+    // when server honors Range (206), only `limit - resume_from` bytes remain.
+    const std::uint64_t effective_limit =
+        (limit == 0) ? 0 : (status == 206 && resume_from < limit ? limit - resume_from : limit);
+    if (effective_limit != 0 && content_length && *content_length > effective_limit) {
+        return fail(Errc::limit_exceeded, "response Content-Length exceeds declared size");
+    }
     std::vector<std::byte> buf(65536);
     std::uint64_t received = 0;
     for (;;) {
         DIST_TRY(cancel.check());
         DWORD avail = 0;
-        if (!::WinHttpQueryDataAvailable(req.h, &avail)) return fail_last_os_error("WinHttpQueryDataAvailable");
+        if (!::WinHttpQueryDataAvailable(req.h, &avail)) {
+            return std::unexpected(winhttp_error("WinHttpQueryDataAvailable", ::GetLastError()));
+        }
         if (avail == 0) break;
         const DWORD want = static_cast<DWORD>(std::min<std::size_t>(avail, buf.size()));
         DWORD got = 0;
-        if (!::WinHttpReadData(req.h, buf.data(), want, &got)) return fail_last_os_error("WinHttpReadData");
+        if (!::WinHttpReadData(req.h, buf.data(), want, &got)) {
+            return std::unexpected(winhttp_error("WinHttpReadData", ::GetLastError()));
+        }
         if (got == 0) break;
-        if (limit != 0 && received + got > limit) return fail(Errc::limit_exceeded, "response exceeds declared size");
+        if (effective_limit != 0 && received + got > effective_limit) {
+            return fail(Errc::limit_exceeded, "response exceeds declared size");
+        }
         DIST_TRY(on_chunk(std::span(buf).first(got), static_cast<long>(status)));
         received += got;
+    }
+    if ((status == 200 || status == 206) && content_length && received < *content_length) {
+        return fail(Errc::network,
+                    std::format("truncated HTTP response: received {} of {} bytes", received, *content_length));
     }
     return static_cast<long>(status);
 }

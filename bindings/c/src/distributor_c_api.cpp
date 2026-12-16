@@ -7,8 +7,10 @@
 #include "foundation/Http.hpp"
 
 #include <condition_variable>
+#include <cstddef>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -92,6 +94,8 @@ struct distributor_context {
     std::mutex mutex;
     std::optional<core::UpdateInfo> last_check;
     std::shared_ptr<OperationState> active;  // at most one running operation
+    std::mutex log_mutex;
+    std::deque<std::pair<int32_t, std::string>> log_queue;
 };
 
 struct distributor_operation {
@@ -121,6 +125,7 @@ void finish(const std::shared_ptr<OperationState>& op, distributor_status status
 }
 
 void fill_update(const core::UpdateInfo& u, distributor_update_info* out) {
+    const std::uint32_t caller = out->struct_size;
     distributor_update_info tmp{};
     tmp.struct_size = sizeof(tmp);
     tmp.available = u.available ? 1 : 0;
@@ -129,17 +134,48 @@ void fill_update(const core::UpdateInfo& u, distributor_update_info* out) {
     tmp.notes = dup(u.notes);
     tmp.notes_url = dup(u.notes_url);
     tmp.download_size = u.download_size;
-    const std::uint32_t caller = out->struct_size;
+    if (caller >= offsetof(distributor_update_info, download_url) + sizeof(tmp.download_url)) {
+        tmp.download_url = dup(u.download_url);
+    }
+    if (caller >= offsetof(distributor_update_info, current_version) + sizeof(tmp.current_version)) {
+        tmp.current_version = dup(u.current_version);
+    }
+    tmp.in_app_install_supported = u.in_app_install_supported ? 1 : 0;
+    tmp.using_delta = u.using_delta ? 1 : 0;
     std::memcpy(out, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
     out->struct_size = caller;
 }
 
-distributor_status do_check(distributor_context* ctx, const CancelToken& cancel) {
-    auto info = ctx->client->check(cancel);
+distributor_status do_check(distributor_context* ctx, const core::CheckOptions& opts, const CancelToken& cancel) {
+    auto info = ctx->client->check(opts, cancel);
     if (!info) return set_error(info.error());
     const std::scoped_lock lock(ctx->mutex);
     ctx->last_check = std::move(*info);
     return DISTRIBUTOR_OK;
+}
+
+Result<core::CheckOptions> convert_check_options(const distributor_check_options* options) {
+    core::CheckOptions out;
+    if (options == nullptr) return out;
+    distributor_check_options o{};
+    if (!read_versioned(options, o)) return fail(Errc::invalid_argument, "options.struct_size is not set");
+    if (o.feed_url != nullptr) out.feed_url = o.feed_url;
+    if (o.current_version != nullptr) out.current_version = o.current_version;
+    if (o.channel != nullptr) out.channel = o.channel;
+    if (o.platform != nullptr) out.platform = o.platform;
+    if (o.arch != nullptr) out.arch = o.arch;
+    if (o.auth_token != nullptr) out.auth_token = o.auth_token;
+    if (o.headers != nullptr) {
+        for (std::size_t i = 0; i < o.header_count; ++i) {
+            if (o.headers[i].name == nullptr || o.headers[i].value == nullptr) {
+                return fail(Errc::invalid_argument, "NULL HTTP header name or value");
+            }
+            out.headers.emplace_back(o.headers[i].name, o.headers[i].value);
+        }
+    }
+    out.auto_update = o.auto_update != 0;
+    if (o.allow_insecure_http >= 0) out.allow_insecure_http = (o.allow_insecure_http != 0);
+    return out;
 }
 
 distributor_status do_download(distributor_context* ctx, distributor_progress_fn progress, void* user,
@@ -203,8 +239,8 @@ const char* distributor_version_string(void) { return DISTRIBUTOR_VERSION_STRING
 uint64_t distributor_capabilities(void) {
     uint64_t caps = DISTRIBUTOR_CAP_ROLLBACK | DISTRIBUTOR_CAP_DELTA;
     if (net::https_supported()) caps |= DISTRIBUTOR_CAP_HTTPS;
-#if defined(__linux__) || defined(_WIN32)
-    caps |= DISTRIBUTOR_CAP_SELF_UPDATE;
+#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+    if (net::https_supported()) caps |= DISTRIBUTOR_CAP_SELF_UPDATE;
 #endif
     return caps;
 }
@@ -244,22 +280,43 @@ distributor_status distributor_context_create(const distributor_context_options*
         if (options == nullptr) distributor_context_options_init(&o);
         auto ctx = std::make_unique<distributor_context>();
         ctx->logger = std::make_shared<Logger>();
-        if (o.log_callback != nullptr) {
-            const auto cb = o.log_callback;
-            void* user = o.log_user_data;
-            ctx->logger->set_sink(
-                [cb, user](LogLevel level, std::string_view message) {
-                    const std::string copy(message);
-                    cb(user, static_cast<int32_t>(level), copy.c_str());
-                },
-                static_cast<LogLevel>(std::clamp<int32_t>(o.log_level, 0, 4)));
-        }
+        auto* raw_ctx = ctx.get();
+        const auto cb = o.log_callback;
+        void* user = o.log_user_data;
+        ctx->logger->set_sink(
+            [raw_ctx, cb, user](LogLevel level, std::string_view message) {
+                const std::string copy(message);
+                {
+                    const std::scoped_lock lk(raw_ctx->log_mutex);
+                    if (raw_ctx->log_queue.size() >= 256) raw_ctx->log_queue.pop_front();
+                    raw_ctx->log_queue.emplace_back(static_cast<int32_t>(level), copy);
+                }
+                if (cb != nullptr) cb(user, static_cast<int32_t>(level), copy.c_str());
+            },
+            static_cast<LogLevel>(std::clamp<int32_t>(o.log_level, 0, 4)));
         core::ClientOptions co;
         if (o.install_root != nullptr) co.install_root = fs::from_utf8(o.install_root);
         if (o.source_url != nullptr) co.source_url = o.source_url;
         if (o.channel != nullptr) co.channel = o.channel;
         co.allow_insecure_http = o.allow_insecure_http != 0;
         co.logger = ctx->logger;
+        if (o.app_id != nullptr) co.app_id = o.app_id;
+        if (o.current_version != nullptr) co.current_version = o.current_version;
+        if (o.trusted_root_metadata != nullptr) co.trusted_root_metadata = o.trusted_root_metadata;
+        if (o.trusted_public_key_b64 != nullptr) co.trusted_public_key_b64 = o.trusted_public_key_b64;
+        co.require_os_signature = o.require_os_signature != 0;
+        if (o.platform != nullptr) co.platform = o.platform;
+        if (o.arch != nullptr) co.arch = o.arch;
+        if (o.auth_token != nullptr) co.auth_token = o.auth_token;
+        if (o.headers != nullptr) {
+            for (std::size_t i = 0; i < o.header_count; ++i) {
+                if (o.headers[i].name == nullptr || o.headers[i].value == nullptr) {
+                    return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "NULL HTTP header name or value");
+                }
+                co.headers.emplace_back(o.headers[i].name, o.headers[i].value);
+            }
+        }
+        co.auto_update = o.auto_update != 0;
         auto client = core::UpdateClient::open(co);
         if (!client) return set_error(client.error());
         ctx->client = std::move(*client);
@@ -293,11 +350,13 @@ void distributor_install_info_init(distributor_install_info* info) {
 
 distributor_status distributor_get_install_info(distributor_context* context, distributor_install_info* out) {
     return guarded([&]() -> distributor_status {
-        if (context == nullptr || out == nullptr || out->struct_size < sizeof(std::uint32_t)) {
+        if (context == nullptr || out == nullptr ||
+            out->struct_size < offsetof(distributor_install_info, self_update_supported) + sizeof(int32_t)) {
             return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
         }
         auto info = context->client->info();
         if (!info) return set_error(info.error());
+        const std::uint32_t caller = out->struct_size;
         distributor_install_info tmp{};
         tmp.struct_size = sizeof(tmp);
         tmp.app_id = dup(info->app_id);
@@ -313,13 +372,17 @@ distributor_status distributor_get_install_info(distributor_context* context, di
         tmp.last_error = dup(info->last_error);
         tmp.in_trial = info->in_trial ? 1 : 0;
         tmp.self_update_supported = info->self_update_supported ? 1 : 0;
-        const std::uint32_t caller = out->struct_size;
-        if (caller < sizeof(tmp)) {
-            // Older caller: free the fields it cannot see.
-            distributor_install_info_free(&tmp);
-            return set_error(DISTRIBUTOR_E_INCOMPATIBLE, "distributor_install_info is too small for this library");
+        if (caller >= offsetof(distributor_install_info, install_kind) + sizeof(tmp.install_kind)) {
+            tmp.install_kind = dup(info->install_kind);
         }
-        std::memcpy(out, &tmp, sizeof(tmp));
+        tmp.auto_update = info->auto_update ? 1 : 0;
+        if (caller >= offsetof(distributor_install_info, cli_name) + sizeof(tmp.cli_name)) {
+            tmp.cli_name = dup(info->cli_name);
+        }
+        if (caller >= offsetof(distributor_install_info, cli_bin_dir) + sizeof(tmp.cli_bin_dir)) {
+            tmp.cli_bin_dir = dup(info->cli_bin_dir);
+        }
+        std::memcpy(out, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
         out->struct_size = caller;
         return DISTRIBUTOR_OK;
     });
@@ -332,6 +395,18 @@ void distributor_install_info_free(distributor_install_info* info) {
                      &info->last_error}) {
         std::free(*p);
         *p = nullptr;
+    }
+    if (info->struct_size >= offsetof(distributor_install_info, install_kind) + sizeof(info->install_kind)) {
+        std::free(info->install_kind);
+        info->install_kind = nullptr;
+    }
+    if (info->struct_size >= offsetof(distributor_install_info, cli_name) + sizeof(info->cli_name)) {
+        std::free(info->cli_name);
+        info->cli_name = nullptr;
+    }
+    if (info->struct_size >= offsetof(distributor_install_info, cli_bin_dir) + sizeof(info->cli_bin_dir)) {
+        std::free(info->cli_bin_dir);
+        info->cli_bin_dir = nullptr;
     }
 }
 
@@ -347,17 +422,42 @@ void distributor_update_info_free(distributor_update_info* info) {
     std::free(info->notes);
     std::free(info->notes_url);
     info->version = info->notes = info->notes_url = nullptr;
+    if (info->struct_size >= offsetof(distributor_update_info, download_url) + sizeof(info->download_url)) {
+        std::free(info->download_url);
+        info->download_url = nullptr;
+    }
+    if (info->struct_size >= offsetof(distributor_update_info, current_version) + sizeof(info->current_version)) {
+        std::free(info->current_version);
+        info->current_version = nullptr;
+    }
+}
+
+void distributor_check_options_init(distributor_check_options* options) {
+    if (options == nullptr) return;
+    *options = distributor_check_options{};
+    options->struct_size = sizeof(*options);
+    options->auto_update = 0;
+    options->allow_insecure_http = -1;
 }
 
 distributor_status distributor_check(distributor_context* context, distributor_update_info* out_info) {
+    return distributor_check_with_options(context, nullptr, out_info);
+}
+
+distributor_status distributor_check_with_options(distributor_context* context,
+                                                  const distributor_check_options* options,
+                                                  distributor_update_info* out_info) {
     return guarded([&]() -> distributor_status {
         if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
-        if (out_info != nullptr && out_info->struct_size < sizeof(distributor_update_info)) {
+        if (out_info != nullptr &&
+            out_info->struct_size < offsetof(distributor_update_info, download_size) + sizeof(uint64_t)) {
             return set_error(DISTRIBUTOR_E_INCOMPATIBLE, "distributor_update_info is too small for this library");
         }
+        auto co = convert_check_options(options);
+        if (!co) return set_error(co.error());
         auto op = reserve(context);
         if (!op) return set_error(op.error());
-        const distributor_status st = do_check(context, (*op)->cancel);
+        const distributor_status st = do_check(context, *co, (*op)->cancel);
         finish(*op, st);
         if (st == DISTRIBUTOR_OK && out_info != nullptr) {
             const std::scoped_lock lock(context->mutex);
@@ -367,9 +467,72 @@ distributor_status distributor_check(distributor_context* context, distributor_u
     });
 }
 
+void distributor_remote_release_init(distributor_remote_release* release) {
+    if (release == nullptr) return;
+    *release = distributor_remote_release{};
+    release->struct_size = sizeof(*release);
+    release->in_app_install_supported = -1;
+}
+
+distributor_status distributor_evaluate_update(distributor_context* context,
+                                               const distributor_remote_release* release,
+                                               distributor_update_info* out_info) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || release == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context and release are required");
+        }
+        if (out_info != nullptr &&
+            out_info->struct_size < offsetof(distributor_update_info, download_size) + sizeof(uint64_t)) {
+            return set_error(DISTRIBUTOR_E_INCOMPATIBLE, "distributor_update_info is too small for this library");
+        }
+        distributor_remote_release r{};
+        if (!read_versioned(release, r)) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "release.struct_size is not set");
+        }
+        core::RemoteReleaseInput in;
+        if (r.version != nullptr) in.version = r.version;
+        if (r.download_url != nullptr) in.download_url = r.download_url;
+        if (r.sha256 != nullptr) in.sha256 = r.sha256;
+        if (r.signature != nullptr) in.signature = r.signature;
+        if (r.key_id != nullptr) in.key_id = r.key_id;
+        in.download_size = r.download_size;
+        if (r.notes != nullptr) in.notes = r.notes;
+        if (r.notes_url != nullptr) in.notes_url = r.notes_url;
+        in.mandatory = r.mandatory != 0;
+        if (r.min_app_version != nullptr) in.min_app_version = r.min_app_version;
+        if (r.min_os_version != nullptr) in.min_os_version = r.min_os_version;
+        if (r.current_version != nullptr) in.current_version = r.current_version;
+        if (r.platform != nullptr) in.platform = r.platform;
+        if (r.arch != nullptr) in.arch = r.arch;
+        in.in_app_install_supported = r.in_app_install_supported;
+        if (r.auth_token != nullptr) in.auth_token = r.auth_token;
+        if (r.headers != nullptr) {
+            for (std::size_t i = 0; i < r.header_count; ++i) {
+                if (r.headers[i].name == nullptr || r.headers[i].value == nullptr) {
+                    return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "NULL HTTP header name or value");
+                }
+                in.headers.emplace_back(r.headers[i].name, r.headers[i].value);
+            }
+        }
+        if (r.delta_url != nullptr) in.delta_url = r.delta_url;
+        if (r.delta_sha256 != nullptr) in.delta_sha256 = r.delta_sha256;
+        in.delta_size = r.delta_size;
+        if (r.delta_from_version != nullptr) in.delta_from_version = r.delta_from_version;
+        auto evaluated = context->client->evaluate_remote_release(in);
+        if (!evaluated) return set_error(evaluated.error());
+        {
+            const std::scoped_lock lock(context->mutex);
+            context->last_check = *evaluated;
+        }
+        if (out_info != nullptr) fill_update(*evaluated, out_info);
+        return DISTRIBUTOR_OK;
+    });
+}
+
 distributor_status distributor_get_update_info(distributor_context* context, distributor_update_info* out_info) {
     return guarded([&]() -> distributor_status {
-        if (context == nullptr || out_info == nullptr || out_info->struct_size < sizeof(distributor_update_info)) {
+        if (context == nullptr || out_info == nullptr ||
+            out_info->struct_size < offsetof(distributor_update_info, download_size) + sizeof(uint64_t)) {
             return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
         }
         const std::scoped_lock lock(context->mutex);
@@ -394,8 +557,20 @@ distributor_status distributor_download(distributor_context* context, distributo
 
 distributor_status distributor_check_async(distributor_context* context, distributor_complete_fn on_complete,
                                            void* user_data, distributor_operation** out_operation) {
+    return distributor_check_async_with_options(context, nullptr, on_complete, user_data, out_operation);
+}
+
+distributor_status distributor_check_async_with_options(distributor_context* context,
+                                                        const distributor_check_options* options,
+                                                        distributor_complete_fn on_complete, void* user_data,
+                                                        distributor_operation** out_operation) {
+    auto co = convert_check_options(options);
+    if (!co) return set_error(co.error());
+    core::CheckOptions copied = std::move(*co);
     return start_async(context, on_complete, user_data, out_operation,
-                       [](distributor_context* ctx, const CancelToken& cancel) { return do_check(ctx, cancel); });
+                       [opts = std::move(copied)](distributor_context* ctx, const CancelToken& cancel) {
+                           return do_check(ctx, opts, cancel);
+                       });
 }
 
 distributor_status distributor_download_async(distributor_context* context, distributor_progress_fn progress,
@@ -490,6 +665,124 @@ distributor_status distributor_rollback(distributor_context* context) {
         if (!r) return set_error(r.error());
         return DISTRIBUTOR_OK;
     });
+}
+
+void distributor_user_paths_init(distributor_user_paths* paths) {
+    if (paths == nullptr) return;
+    *paths = distributor_user_paths{};
+    paths->struct_size = sizeof(*paths);
+}
+
+static distributor_status fill_user_paths(const core::UserPaths& up, distributor_user_paths* out) {
+    if (out == nullptr || out->struct_size < sizeof(distributor_user_paths)) {
+        return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid user_paths output buffer");
+    }
+    const std::uint32_t caller = out->struct_size;
+    distributor_user_paths tmp{};
+    tmp.struct_size = sizeof(tmp);
+    tmp.data_dir = dup(fs::to_utf8(up.data_dir));
+    tmp.config_dir = dup(fs::to_utf8(up.config_dir));
+    tmp.cache_dir = dup(fs::to_utf8(up.cache_dir));
+    std::memcpy(out, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
+    out->struct_size = caller;
+    return DISTRIBUTOR_OK;
+}
+
+distributor_status distributor_get_user_paths(distributor_context* context, distributor_user_paths* out_paths) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || out_paths == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        auto up = context->client->user_paths();
+        if (!up) return set_error(up.error());
+        return fill_user_paths(*up, out_paths);
+    });
+}
+
+distributor_status distributor_get_user_paths_for_app(const char* app_id, distributor_user_paths* out_paths) {
+    return guarded([&]() -> distributor_status {
+        if (app_id == nullptr || out_paths == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        auto up = core::user_paths_for(app_id);
+        if (!up) return set_error(up.error());
+        return fill_user_paths(*up, out_paths);
+    });
+}
+
+void distributor_user_paths_free(distributor_user_paths* paths) {
+    if (paths == nullptr) return;
+    std::free(paths->data_dir);
+    std::free(paths->config_dir);
+    std::free(paths->cache_dir);
+    paths->data_dir = paths->config_dir = paths->cache_dir = nullptr;
+}
+
+distributor_status distributor_get_auto_update(distributor_context* context, int32_t* out_enabled) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || out_enabled == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        auto r = context->client->auto_update();
+        if (!r) return set_error(r.error());
+        *out_enabled = *r ? 1 : 0;
+        return DISTRIBUTOR_OK;
+    });
+}
+
+distributor_status distributor_set_auto_update(distributor_context* context, int32_t enabled) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
+        auto r = context->client->set_auto_update(enabled != 0);
+        if (!r) return set_error(r.error());
+        return DISTRIBUTOR_OK;
+    });
+}
+
+void distributor_uninstall_options_init(distributor_uninstall_options* options) {
+    if (options == nullptr) return;
+    *options = distributor_uninstall_options{};
+    options->struct_size = sizeof(*options);
+    options->remove_desktop_integration = 1;
+}
+
+distributor_status distributor_uninstall(distributor_context* context, const distributor_uninstall_options* options) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
+        distributor_uninstall_options o{};
+        if (options != nullptr) {
+            if (!read_versioned(options, o)) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "options.struct_size is not set");
+        } else {
+            distributor_uninstall_options_init(&o);
+        }
+        core::UninstallCallOptions uo;
+        uo.remove_desktop_integration = o.remove_desktop_integration != 0;
+        if (o.exit_timeout_seconds != 0) uo.exit_timeout = std::chrono::seconds(o.exit_timeout_seconds);
+        auto r = context->client->uninstall(uo);
+        if (!r) return set_error(r.error());
+        return DISTRIBUTOR_OK;
+    });
+}
+
+size_t distributor_pop_log(distributor_context* context, int32_t* out_level, char* buffer, size_t capacity) {
+    if (context == nullptr) {
+        if (buffer != nullptr && capacity > 0) buffer[0] = '\0';
+        return 0;
+    }
+    const std::scoped_lock lk(context->log_mutex);
+    if (context->log_queue.empty()) {
+        if (buffer != nullptr && capacity > 0) buffer[0] = '\0';
+        return 0;
+    }
+    const auto entry = std::move(context->log_queue.front());
+    context->log_queue.pop_front();
+    if (out_level != nullptr) *out_level = entry.first;
+    if (buffer != nullptr && capacity > 0) {
+        const std::size_t n = std::min(capacity - 1, entry.second.size());
+        std::memcpy(buffer, entry.second.data(), n);
+        buffer[n] = '\0';
+    }
+    return entry.second.size();
 }
 
 }  // extern "C"

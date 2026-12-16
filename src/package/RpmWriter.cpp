@@ -257,11 +257,51 @@ Result<LinuxPackageResult> create_rpm(const LinuxPackageOptions& o, const Cancel
 
     const std::string bin_name = fs::to_utf8(fs::from_utf8(o.entry).stem());
     const std::string bin_target = base + "/" + o.entry;
-    files.push_back({"/usr/bin/" + bin_name, 0120777, bin_target.size(), {}, bin_target, {}, {}});
+    if (!o.cli_entry.empty()) {
+        DIST_TRY(validate_relative_path(o.cli_entry, "linux"));
+        std::error_code cli_ec;
+        if (!stdfs::is_regular_file(o.input_dir / fs::from_utf8(o.cli_entry), cli_ec)) {
+            return fail(Errc::not_found, "rpm: CLI executable not found in input: " + o.cli_entry);
+        }
+        const std::string cli_bin = o.cli_name.empty() ? fs::to_utf8(fs::from_utf8(o.cli_entry).stem()) : o.cli_name;
+        if (cli_bin.empty() || cli_bin.find_first_of("/\\") != std::string::npos) {
+            return fail(Errc::invalid_argument, "rpm: invalid cli_name: " + cli_bin);
+        }
+        const std::string cli_target = base + "/" + o.cli_entry;
+        files.push_back({"/usr/bin/" + cli_bin, 0120777, cli_target.size(), {}, cli_target, {}, {}});
+        if (bin_name != cli_bin) {
+            files.push_back({"/usr/bin/" + bin_name, 0120777, bin_target.size(), {}, bin_target, {}, {}});
+        }
+    } else {
+        files.push_back({"/usr/bin/" + bin_name, 0120777, bin_target.size(), {}, bin_target, {}, {}});
+    }
+    std::string hicolor_abs;
+    std::string hicolor_bytes;
+    if (!o.icon.empty()) {
+        const stdfs::path cand = o.input_dir / fs::from_utf8(o.icon);
+        std::error_code iec;
+        if (stdfs::is_regular_file(cand, iec)) {
+            const std::string ext = fs::to_utf8(cand.extension());
+            if (ext == ".png" || ext == ".PNG") {
+                hicolor_abs = "/usr/share/icons/hicolor/256x256/apps/" + o.app_id + ".png";
+                DIST_ASSIGN(hicolor_bytes, fs::read_file(cand, 16u << 20));
+            } else if (ext == ".svg" || ext == ".SVG") {
+                hicolor_abs = "/usr/share/icons/hicolor/scalable/apps/" + o.app_id + ".svg";
+                DIST_ASSIGN(hicolor_bytes, fs::read_file(cand, 16u << 20));
+            }
+        }
+    }
     std::string desktop = "[Desktop Entry]\nType=Application\nName=" + (o.app_name.empty() ? o.app_id : o.app_name) +
-                          "\nExec=\"" + bin_target + "\" %U\nTryExec=" + bin_target + "\nTerminal=false\nCategories=Utility;\n";
+                          "\nExec=\"" + bin_target + "\" %U\nTryExec=" + bin_target + "\n";
+    if (!hicolor_abs.empty()) desktop += "Icon=" + o.app_id + "\n";
+    else if (!o.icon.empty()) desktop += "Icon=" + base + "/" + o.icon + "\n";
+    desktop += "Terminal=false\nCategories=Utility;\nStartupWMClass=" + o.app_id + "\n";
     files.push_back({"/usr/share/applications/" + o.app_id + ".desktop", 0100644, desktop.size(),
                      crypto::hex(crypto::sha256(desktop)), {}, desktop, {}});
+    if (!hicolor_abs.empty()) {
+        files.push_back({hicolor_abs, 0100644, hicolor_bytes.size(),
+                         crypto::hex(crypto::sha256(hicolor_bytes)), {}, std::move(hicolor_bytes), {}});
+    }
     std::ranges::sort(files, [](const CpioFile& a, const CpioFile& b) { return a.abs_path < b.abs_path; });
 
     // 1. Stream compressed cpio payload to a temporary file.

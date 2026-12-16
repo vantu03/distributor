@@ -7,6 +7,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+
 using namespace distributor;
 using test::TempDir;
 
@@ -74,6 +76,9 @@ TEST_CASE("sha256 and Ed25519 primitives", "[foundation][crypto]") {
     REQUIRE(b64);
     CHECK(b64->size() == crypto::signature_size);
     CHECK_FALSE(crypto::unbase64("not base64!"));
+    std::string secret = "top-secret-seed-material";
+    crypto::secure_zero(secret.data(), secret.size());
+    CHECK(std::all_of(secret.begin(), secret.end(), [](char c) { return c == '\0'; }));
 }
 
 TEST_CASE("RFC 3339 timestamps round-trip", "[foundation]") {
@@ -127,7 +132,7 @@ TEST_CASE("processes are spawned without a shell", "[foundation][process]") {
     CHECK(*code == 7);
     // Metacharacters in arguments are passed verbatim.
     TempDir dir;
-    o.executable = "/bin/touch";
+    o.executable = std::filesystem::exists("/usr/bin/touch") ? "/usr/bin/touch" : "/bin/touch";
     o.args = {(dir / "a; rm -rf b").string()};
     REQUIRE(process::run(o));
     CHECK(std::filesystem::exists(dir / "a; rm -rf b"));

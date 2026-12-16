@@ -29,6 +29,42 @@ ctest --preset linux-x64-release --output-on-failure
 (cd build/linux-x64-release && cpack -G TGZ)
 ```
 
+### Cross-Compiling Linux ARM64 (`aarch64`) on Linux x64
+
+Install the GNU `aarch64` cross-compiler (and optionally `qemu-user` + `qemu-user-binfmt` to run ARM64 CTest suites directly on Linux x64):
+
+```sh
+sudo apt update && sudo apt install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+# Optional (run ARM64 tests on x64 host):
+sudo apt install -y qemu-user qemu-user-binfmt
+```
+
+Then configure, build, and test with the `linux-arm64-*` presets (vcpkg automatically builds all static dependencies for `arm64-linux-distributor`):
+
+```sh
+export VCPKG_ROOT=/opt/vcpkg
+cmake --preset linux-arm64-release
+cmake --build --preset linux-arm64-release
+ctest --preset linux-arm64-release --output-on-failure
+```
+
+### Cross-Compiling Windows ARM64 on Windows x64
+
+Install the **MSVC C++ ARM64/ARM64EC build tools** (`Microsoft.VisualStudio.Component.VC.Tools.ARM64`) component in Visual Studio Installer, then run the helper script from any PowerShell window:
+
+```powershell
+.\scripts\build-windows-arm64.ps1              # Release + ARM64 PE/ABI & SDK audit
+.\scripts\build-windows-arm64.ps1 -Package     # Also produce distributor-sdk-*-windows-arm64.zip
+```
+
+Or manually from a shell initialized with `vcvarsall.bat amd64_arm64`:
+
+```powershell
+cmake --preset windows-arm64-release
+cmake --build --preset windows-arm64-release
+ctest --preset windows-arm64-cross --output-on-failure
+```
+
 ### Runtime-Only SDK Build (Minimal Dependencies)
 
 To build only `libdistributor` and the runtime stubs without `yaml-cpp`,

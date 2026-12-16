@@ -63,7 +63,6 @@ bool wait_for_state(const core::Layout& layout, const std::function<bool(const c
 
 }  // namespace
 
-#if !defined(_WIN32)
 TEST_CASE("end-to-end: package, setup, HTTP update with resume, rollback, rotation, repair, uninstall", "[e2e]") {
     TempDir tmp;
     const stdfs::path project = tmp / "project";
@@ -74,6 +73,11 @@ TEST_CASE("end-to-end: package, setup, HTTP update with resume, rollback, rotati
     stdfs::create_directories(server_dir);
     stdfs::create_directories(user_data);
 
+    const std::string os = std::string(platform::current_os());
+    const std::string arch = std::string(platform::current_arch());
+    const std::string entry = core::executable_name("hello_update");
+    const std::string formats = (os == "windows") ? "[distpkg, setup, zip]" : "[distpkg, setup, tar.zst]";
+
     test::LocalHttpServer server(server_dir);
     const std::string repo_url = server.base_url();
 
@@ -83,12 +87,12 @@ TEST_CASE("end-to-end: package, setup, HTTP update with resume, rollback, rotati
   name: Hello Update
   version: 1.0.0
   publisher: Distributor E2E
-  entry: hello_update
+  entry: {}
 build:
   provider: prebuilt
 targets:
-  linux:
-    formats: [distpkg, setup, tar.zst]
+  {}:
+    formats: {}
 updates:
   channel: stable
   repository: {}
@@ -106,17 +110,25 @@ publish:
 package:
   zstd_level: 1
 )",
-                                                          repo_url, fs::to_utf8(server_dir)));
+                                                          entry, os, formats, repo_url, fs::to_utf8(server_dir)));
 
     REQUIRE(run_cli(project, {"keygen", "--quiet"}) == 0);
 
     // 2. Package, release and publish v1.0.0.
+    // Release filenames default to sanitized app.name ("Hello-Update"), never exposing reverse-DNS app.id.
     REQUIRE(run_cli(project, {"package", "--input", fs::to_utf8(examples_dir() / "hello-v1"), "--version", "1.0.0",
                               "--quiet"}) == 0);
-    const stdfs::path pkg_v1 = project / "dist" / "1.0.0" / "com.example.hello-1.0.0-linux-x64-full.distpkg";
-    const stdfs::path setup_v1 = project / "dist" / "1.0.0" / "com.example.hello-1.0.0-linux-x64-setup";
+    const stdfs::path pkg_v1 =
+        project / "dist" / "1.0.0" / std::format("Hello-Update-1.0.0-{}-{}-full.distpkg", os, arch);
+    const stdfs::path setup_v1 = project / "dist" / "1.0.0" /
+                                 core::executable_name(std::format("Hello-Update-1.0.0-{}-{}-setup", os, arch));
     REQUIRE(stdfs::is_regular_file(pkg_v1));
     REQUIRE(stdfs::is_regular_file(setup_v1));
+    if (os == "windows") {
+        const stdfs::path zip_v1 =
+            project / "dist" / "1.0.0" / std::format("Hello-Update-1.0.0-{}-{}-portable.zip", os, arch);
+        REQUIRE(stdfs::is_regular_file(zip_v1));
+    }
     REQUIRE(run_cli(project, {"verify", fs::to_utf8(pkg_v1), "--quiet"}) == 0);
     REQUIRE(run_cli(project, {"release", "--version", "1.0.0", "--notes", "Initial release", "--quiet"}) == 0);
     REQUIRE(run_cli(project, {"publish", "--quiet"}) == 0);
@@ -148,7 +160,7 @@ package:
         return *rc;
     };
     REQUIRE(run_app({"--info"}) == 0);
-    REQUIRE(test::read(history).find("1.0.0 start") != std::string::npos);
+    REQUIRE(wait_for_file_contains(history, "1.0.0 start", std::chrono::seconds(15)));
 
     // 5. Release v1.1.0 and update in-app over loopback HTTP with fault injection.
     REQUIRE(run_cli(project, {"package", "--input", fs::to_utf8(examples_dir() / "hello-v2"), "--version", "1.1.0",
@@ -192,7 +204,12 @@ package:
         std::chrono::seconds(15)));
 
     // Subsequent update check must skip blocked 1.2.0 (no re-download/apply).
+    const int reqs_before = server.request_count();
     REQUIRE(run_app({"--update"}) == 0);
+    const auto req_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    while (server.request_count() == reqs_before && std::chrono::steady_clock::now() < req_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
     auto st_after = core::load_state(layout);
     REQUIRE(st_after);
     CHECK(st_after->current == "1.1.0");
@@ -234,7 +251,8 @@ package:
         // Manually write channel index at metadata version 10 signed by new release key.
         auto rel_key_loaded = package::read_secret_key(project / "keys" / "release.key");
         REQUIRE(rel_key_loaded);
-        const stdfs::path pkg_13 = project / "dist" / "1.3.0" / "com.example.hello-1.3.0-linux-x64-full.distpkg";
+        const stdfs::path pkg_13 =
+            project / "dist" / "1.3.0" / std::format("Hello-Update-1.3.0-{}-{}-full.distpkg", os, arch);
         REQUIRE(fs::copy_file(pkg_13, server_dir / "packages" / pkg_13.filename(), false));
         package::ReleaseIndex idx;
         idx.version = 10;
@@ -245,7 +263,7 @@ package:
         package::Release r;
         r.version = *Version::parse("1.3.0");
         r.published = idx.published;
-        r.artifacts.push_back({"linux", "x64", package::ArtifactKind::full, "", "packages/" + fs::to_utf8(pkg_13.filename()),
+        r.artifacts.push_back({os, arch, package::ArtifactKind::full, "", "packages/" + fs::to_utf8(pkg_13.filename()),
                                stdfs::file_size(pkg_13), crypto::hex(*crypto::sha256_file(pkg_13))});
         idx.releases.push_back(r);
         test::write(server_dir / "release.stable.json",
@@ -259,22 +277,44 @@ package:
     }
 
     // 8. Tamper with an installed file, verify repair detects and fixes it.
-    const stdfs::path installed_lib = layout.version_dir("1.3.0") / "libdistributor.so.1";
+    const std::string runtime_lib =
+        (os == "windows") ? "distributor.dll" : ((os == "macos") ? "libdistributor.1.dylib" : "libdistributor.so.1");
+    const stdfs::path installed_lib = layout.version_dir("1.3.0") / runtime_lib;
     {
-        auto f = fs::File::open(installed_lib, fs::File::Mode::read_write);
+        // On Windows the freshly healthy child process may still hold the DLL mapped briefly while exiting.
+        Result<fs::File> f = fail(Errc::busy, "waiting");
+        const auto tamper_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < tamper_deadline) {
+            f = fs::File::open(installed_lib, fs::File::Mode::read_write);
+            if (f) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         REQUIRE(f);
         const std::array<std::byte, 4> junk{std::byte{0}, std::byte{0}, std::byte{0}, std::byte{0}};
         REQUIRE(f->write_all(junk));
     }
     CHECK(run_cli(project, {"repair", "--install-root", fs::to_utf8(install_root), "--quiet"}) != 0);
-    const stdfs::path pkg_13 = project / "dist" / "1.3.0" / "com.example.hello-1.3.0-linux-x64-full.distpkg";
+    const stdfs::path pkg_13 =
+        project / "dist" / "1.3.0" / std::format("Hello-Update-1.3.0-{}-{}-full.distpkg", os, arch);
     REQUIRE(run_cli(project, {"repair", "--install-root", fs::to_utf8(install_root), "--package", fs::to_utf8(pkg_13),
                               "--quiet"}) == 0);
     REQUIRE(run_cli(project, {"repair", "--install-root", fs::to_utf8(install_root), "--quiet"}) == 0);
 
-    // 9. Uninstall cleanly while preserving user data.
+    // 9. Verify CLI generated signed manifest.json in published server repo,
+    // plus CLI sign --dry-run (macOS codesign+notarytool+stapler+spctl & Windows signtool) and rotate-key.
+    CHECK(stdfs::is_regular_file(server_dir / "manifest.json"));
+    REQUIRE(run_cli(project, {"sign", fs::to_utf8(pkg_13), "--platform", "macos", "--identity", "DevID", "--notarize",
+                              "--notary-profile", "prof", "--dry-run", "--quiet"}) == 0);
+    REQUIRE(run_cli(project, {"sign", "MiniCut.pkg", "--platform", "macos", "--identity", "DevID App",
+                              "--installer-identity", "DevID Installer", "--notarize", "--notary-key", "AuthKey.p8",
+                              "--notary-key-id", "KEY1234567", "--notary-issuer", "00000000-0000-0000-0000-000000000000",
+                              "--dry-run", "--quiet"}) == 0);
+    REQUIRE(run_cli(project, {"sign", fs::to_utf8(setup_v1), "--platform", "windows", "--cert-file", "cert.pfx",
+                              "--dry-run", "--quiet"}) == 0);
+    REQUIRE(run_cli(project, {"rotate-key", "--quiet"}) == 0);
+
+    // 10. Uninstall cleanly while preserving user data.
     REQUIRE(run_cli(project, {"uninstall", "--install-root", fs::to_utf8(install_root), "--quiet"}) == 0);
     CHECK_FALSE(stdfs::exists(layout.state_file()));
     CHECK(stdfs::is_regular_file(history));
 }
-#endif

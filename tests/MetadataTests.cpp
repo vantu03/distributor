@@ -127,3 +127,58 @@ TEST_CASE("release index verification", "[metadata]") {
         }
     }
 }
+
+TEST_CASE("server manifest.json signs, verifies per OS/arch and rejects tampering", "[metadata][manifest]") {
+    auto keys = test::make_keys("com.example.minicut");
+
+    ServerManifest m;
+    m.app_id = "com.example.minicut";
+    m.channel = "stable";
+    m.version = *Version::parse("2.0.0");
+    m.published = platform::unix_now();
+    m.notes = "Added timeline export";
+
+    ServerManifestPlatform linux_x64;
+    linux_x64.download_url = "packages/minicut-2.0.0-linux-x64-full.distpkg";
+    linux_x64.sha256 = std::string(64, 'f');
+    linux_x64.size = 42000;
+    linux_x64.in_app_install = true;
+    sign_server_manifest_platform(m, "linux-x64", linux_x64, keys.release);
+    m.platforms.emplace("linux-x64", linux_x64);
+
+    ServerManifestPlatform ios;
+    ios.download_url = "https://apps.apple.com/app/id000000";
+    ios.in_app_install = false;
+    sign_server_manifest_platform(m, "ios", ios, keys.release);
+    m.platforms.emplace("ios", ios);
+
+    const std::string json_text = serialize_server_manifest(m);
+    auto parsed = parse_server_manifest(json_text);
+    REQUIRE(parsed);
+    CHECK(parsed->version.to_string() == "2.0.0");
+    REQUIRE(parsed->platforms.contains("linux-x64"));
+    REQUIRE(parsed->platforms.contains("ios"));
+    CHECK(parsed->platforms.at("linux-x64").in_app_install);
+    CHECK_FALSE(parsed->platforms.at("ios").in_app_install);
+
+    // Valid signature passes against both Root and raw PublicKey.
+    CHECK(verify_server_manifest_platform(*parsed, "linux-x64", parsed->platforms.at("linux-x64"), keys.meta));
+    CHECK(verify_server_manifest_platform_with_key(*parsed, "linux-x64", parsed->platforms.at("linux-x64"),
+                                                   keys.release.public_key()));
+
+    // Tampering with download_url, sha256, version or platform key invalidates signature.
+    auto bad = parsed->platforms.at("linux-x64");
+    bad.download_url = "https://evil.example/trojan.distpkg";
+    CHECK(verify_server_manifest_platform(*parsed, "linux-x64", bad, keys.meta).error().code ==
+          Errc::signature_invalid);
+
+    CHECK(verify_server_manifest_platform(*parsed, "windows-x64", parsed->platforms.at("linux-x64"), keys.meta)
+              .error()
+              .code == Errc::signature_invalid);
+
+    // Signed by untrusted attacker key: rejected.
+    auto attacker = test::make_keys("com.example.minicut");
+    CHECK(verify_server_manifest_platform(*parsed, "linux-x64", parsed->platforms.at("linux-x64"), attacker.meta)
+              .error()
+              .code == Errc::signature_invalid);
+}

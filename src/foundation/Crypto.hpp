@@ -29,6 +29,8 @@ using Signature = std::array<std::uint8_t, signature_size>;
 [[nodiscard]] Result<> initialize();
 
 void random_bytes(std::span<std::uint8_t> out) noexcept;
+// Securely zeroes sensitive memory without dead-store elimination.
+void secure_zero(void* data, std::size_t size) noexcept;
 
 [[nodiscard]] std::string hex(std::span<const std::uint8_t> bytes);
 [[nodiscard]] Result<std::vector<std::uint8_t>> unhex(std::string_view text);

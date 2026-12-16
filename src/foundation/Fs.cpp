@@ -65,9 +65,10 @@ Result<File> File::open(const stdfs::path& path, Mode mode, bool) {
         case Mode::read_write: access = GENERIC_READ | GENERIC_WRITE; disposition = OPEN_ALWAYS; break;
         case Mode::append: access = FILE_APPEND_DATA; disposition = OPEN_ALWAYS; break;
     }
-    const DWORD share = FILE_SHARE_READ | FILE_SHARE_DELETE | (mode == Mode::read ? FILE_SHARE_WRITE : 0);
-    HANDLE h = ::CreateFileW(path.c_str(), access, share, nullptr, disposition,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    const DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD flags =
+        FILE_ATTRIBUTE_NORMAL | (mode == Mode::read ? 0u : static_cast<DWORD>(FILE_FLAG_OPEN_REPARSE_POINT));
+    HANDLE h = ::CreateFileW(path.c_str(), access, share, nullptr, disposition, flags, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
         return fail_last_os_error("open " + to_utf8(path));
     }

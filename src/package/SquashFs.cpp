@@ -458,6 +458,14 @@ Result<LinuxPackageResult> create_appimage(const AppImageOptions& o, const Cance
     const std::string desktop = std::format("[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\nCategories=Utility;\n",
                                             o.pkg.app_name.empty() ? o.pkg.app_id : o.pkg.app_name, o.pkg.entry, o.pkg.app_id);
     DIST_TRY(fs::write_file_atomic(appdir / fs::from_utf8(o.pkg.app_id + ".desktop"), desktop));
+    if (!o.pkg.icon.empty()) {
+        const stdfs::path icon_src = o.pkg.input_dir / fs::from_utf8(o.pkg.icon);
+        if (stdfs::is_regular_file(icon_src, ec)) {
+            const std::string ext = icon_src.extension().empty() ? ".png" : fs::to_utf8(icon_src.extension());
+            DIST_TRY(fs::copy_file(icon_src, appdir / fs::from_utf8(o.pkg.app_id + ext), false));
+            DIST_TRY(fs::copy_file(icon_src, appdir / ".DirIcon", false));
+        }
+    }
 
     // Concatenate runtime + SquashFS image directly into the final AppImage.
     DIST_TRY(fs::create_directories(o.pkg.output_file.parent_path().empty() ? stdfs::path(".")

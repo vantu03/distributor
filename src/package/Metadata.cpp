@@ -304,4 +304,155 @@ Result<ReleaseIndex> verify_release_index(const Root& root, std::string_view env
     return idx;
 }
 
+std::string server_manifest_signing_message(std::string_view app_id, const Version& version,
+                                            std::string_view platform_key, const ServerManifestPlatform& entry) {
+    return std::format("distributor-manifest-v1\n{}\n{}\n{}\n{}\n{}\n{}\n", app_id, version.to_string(),
+                       platform_key, entry.download_url, entry.sha256, entry.size);
+}
+
+void sign_server_manifest_platform(const ServerManifest& manifest, std::string_view platform_key,
+                                   ServerManifestPlatform& entry, const crypto::SecretKey& release_key) {
+    const std::string msg = server_manifest_signing_message(manifest.app_id, manifest.version, platform_key, entry);
+    const auto sig = release_key.sign(std::as_bytes(std::span(msg)));
+    entry.signature = crypto::base64(sig);
+    entry.key_id = crypto::key_id(release_key.public_key());
+}
+
+Result<> verify_server_manifest_platform_with_key(const ServerManifest& manifest, std::string_view platform_key,
+                                                  const ServerManifestPlatform& entry,
+                                                  const crypto::PublicKey& public_key) {
+    if (entry.signature.empty()) {
+        return fail(Errc::signature_invalid, "manifest platform '" + std::string(platform_key) + "' has no signature");
+    }
+    DIST_ASSIGN(const auto sig, crypto::unbase64(entry.signature));
+    if (sig.size() != crypto::signature_size) {
+        return fail(Errc::signature_invalid, "manifest signature must be 64 bytes");
+    }
+    if (!entry.key_id.empty() && entry.key_id != crypto::key_id(public_key)) {
+        return fail(Errc::untrusted, "manifest key_id does not match trusted public key");
+    }
+    const std::string msg = server_manifest_signing_message(manifest.app_id, manifest.version, platform_key, entry);
+    if (!crypto::verify(public_key, std::as_bytes(std::span(msg)), sig)) {
+        return fail(Errc::signature_invalid,
+                    "manifest Ed25519 signature verification failed for " + std::string(platform_key));
+    }
+    return {};
+}
+
+Result<> verify_server_manifest_platform(const ServerManifest& manifest, std::string_view platform_key,
+                                         const ServerManifestPlatform& entry, const Root& root) {
+    if (entry.signature.empty()) {
+        return fail(Errc::signature_invalid, "manifest platform '" + std::string(platform_key) + "' has no signature");
+    }
+    if (!manifest.app_id.empty() && manifest.app_id != root.app_id) {
+        return fail(Errc::untrusted,
+                    std::format("manifest app_id '{}' differs from trusted root '{}'", manifest.app_id, root.app_id));
+    }
+    DIST_ASSIGN(const auto sig, crypto::unbase64(entry.signature));
+    if (sig.size() != crypto::signature_size) {
+        return fail(Errc::signature_invalid, "manifest signature must be 64 bytes");
+    }
+    const std::string msg = server_manifest_signing_message(manifest.app_id, manifest.version, platform_key, entry);
+    for (const auto& kid : root.release.key_ids) {
+        if (!entry.key_id.empty() && kid != entry.key_id) continue;
+        const auto it = root.keys.find(kid);
+        if (it == root.keys.end()) continue;
+        if (crypto::verify(it->second, std::as_bytes(std::span(msg)), sig)) return {};
+    }
+    return fail(Errc::signature_invalid,
+                "manifest Ed25519 signature is not trusted for " + std::string(platform_key));
+}
+
+std::string serialize_server_manifest(const ServerManifest& m) {
+    json plats = json::object();
+    for (const auto& [key, p] : m.platforms) {
+        json pj = {{"download_url", p.download_url},
+                   {"sha256", p.sha256},
+                   {"size", p.size},
+                   {"signature", p.signature},
+                   {"in_app_install", p.in_app_install}};
+        if (!p.key_id.empty()) pj["key_id"] = p.key_id;
+        plats[key] = std::move(pj);
+    }
+    json j = {{"format_version", m.format_version},
+              {"app_id", m.app_id},
+              {"channel", m.channel},
+              {"version", m.version.to_string()},
+              {"mandatory", m.mandatory},
+              {"platforms", std::move(plats)}};
+    if (m.published != 0) j["published"] = platform::format_rfc3339(m.published);
+    if (m.expires != 0) j["expires"] = platform::format_rfc3339(m.expires);
+    if (!m.notes.empty()) j["notes"] = m.notes;
+    if (!m.notes_url.empty()) j["notes_url"] = m.notes_url;
+    if (!m.min_app_version.empty()) j["min_app_version"] = m.min_app_version;
+    if (!m.min_os_version.empty()) j["min_os_version"] = m.min_os_version;
+    return j.dump(2) + "\n";
+}
+
+Result<ServerManifest> parse_server_manifest(std::string_view json_text) {
+    DIST_ASSIGN(const json j, parse_object(json_text, "manifest.json"));
+    ServerManifest m;
+    if (const auto fv = j.find("format_version"); fv != j.end() && !fv->is_null()) {
+        if (!fv->is_number_unsigned()) return fail(Errc::corrupt, "manifest.json: invalid format_version");
+        const auto v = fv->get<std::uint64_t>();
+        if (v != static_cast<std::uint64_t>(server_manifest_format_version)) {
+            return fail(Errc::incompatible, std::format("manifest.json: unsupported format_version {}", v));
+        }
+        m.format_version = static_cast<int>(v);
+    }
+    DIST_ASSIGN(m.app_id, str(j, "app_id", "manifest.json", false));
+    if (!m.app_id.empty() && !is_valid_app_id(m.app_id)) {
+        return fail(Errc::corrupt, "manifest.json: invalid app_id");
+    }
+    DIST_ASSIGN(const std::string ch, str(j, "channel", "manifest.json", false));
+    if (!ch.empty()) {
+        if (!is_valid_channel(ch)) return fail(Errc::corrupt, "manifest.json: invalid channel");
+        m.channel = ch;
+    }
+    DIST_ASSIGN(const std::string vtext, str(j, "version", "manifest.json"));
+    DIST_ASSIGN(m.version, Version::parse(vtext));
+    DIST_ASSIGN(m.published, timestamp(j, "published", "manifest.json", false));
+    DIST_ASSIGN(m.expires, timestamp(j, "expires", "manifest.json", false));
+    DIST_ASSIGN(m.notes, str(j, "notes", "manifest.json", false));
+    DIST_ASSIGN(m.notes_url, str(j, "notes_url", "manifest.json", false));
+    DIST_ASSIGN(m.min_app_version, str(j, "min_app_version", "manifest.json", false));
+    DIST_ASSIGN(m.min_os_version, str(j, "min_os_version", "manifest.json", false));
+    if (const auto mand = j.find("mandatory"); mand != j.end() && !mand->is_null()) {
+        if (!mand->is_boolean()) return fail(Errc::corrupt, "manifest.json: mandatory must be boolean");
+        m.mandatory = mand->get<bool>();
+    }
+    const auto plats = j.find("platforms");
+    if (plats == j.end() || !plats->is_object() || plats->size() > 64) {
+        return fail(Errc::corrupt, "manifest.json: missing or invalid platforms object");
+    }
+    for (const auto& [key, pj] : plats->items()) {
+        if (key.empty() || key.size() > 64 || !pj.is_object()) {
+            return fail(Errc::corrupt, "manifest.json: invalid platform entry");
+        }
+        ServerManifestPlatform p;
+        DIST_ASSIGN(p.download_url, str(pj, "download_url", "manifest platform", false));
+        if (p.download_url.find_first_of("\r\n\t ") != std::string::npos) {
+            return fail(Errc::corrupt, "manifest.json: invalid download_url for " + key);
+        }
+        DIST_ASSIGN(p.sha256, str(pj, "sha256", "manifest platform", false));
+        if (!p.sha256.empty() && !is_hex_sha256(p.sha256)) {
+            return fail(Errc::corrupt, "manifest.json: sha256 must be lowercase hex for " + key);
+        }
+        if (const auto sz = pj.find("size"); sz != pj.end() && !sz->is_null()) {
+            if (!sz->is_number_unsigned()) return fail(Errc::corrupt, "manifest.json: size must be unsigned int");
+            p.size = sz->get<std::uint64_t>();
+        }
+        DIST_ASSIGN(p.signature, str(pj, "signature", "manifest platform", false));
+        DIST_ASSIGN(p.key_id, str(pj, "key_id", "manifest platform", false));
+        if (const auto iai = pj.find("in_app_install"); iai != pj.end() && !iai->is_null()) {
+            if (!iai->is_boolean()) return fail(Errc::corrupt, "manifest.json: in_app_install must be boolean");
+            p.in_app_install = iai->get<bool>();
+        } else {
+            p.in_app_install = (key != "ios" && key != "android" && key != "web");
+        }
+        m.platforms.emplace(key, std::move(p));
+    }
+    return m;
+}
+
 }  // namespace distributor::package

@@ -64,6 +64,11 @@ typedef distributor_complete_fn_native = ffi.Void Function(
   ffi.Pointer<ffi.Char> error_message,
 );
 
+final class distributor_http_header extends ffi.Struct {
+  external ffi.Pointer<ffi.Char> name;
+  external ffi.Pointer<ffi.Char> value;
+}
+
 final class distributor_context_options extends ffi.Struct {
   @ffi.Uint32()
   external int struct_size;
@@ -76,6 +81,70 @@ final class distributor_context_options extends ffi.Struct {
   external ffi.Pointer<ffi.Void> log_user_data;
   @ffi.Int32()
   external int log_level;
+  external ffi.Pointer<ffi.Char> app_id;
+  external ffi.Pointer<ffi.Char> current_version;
+  external ffi.Pointer<ffi.Char> trusted_root_metadata;
+  external ffi.Pointer<ffi.Char> trusted_public_key_b64;
+  @ffi.Int32()
+  external int require_os_signature;
+  external ffi.Pointer<ffi.Char> platform;
+  external ffi.Pointer<ffi.Char> arch;
+  external ffi.Pointer<ffi.Char> auth_token;
+  external ffi.Pointer<distributor_http_header> headers;
+  @ffi.Size()
+  external int header_count;
+  @ffi.Int32()
+  external int auto_update;
+}
+
+final class distributor_check_options extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+  external ffi.Pointer<ffi.Char> feed_url;
+  external ffi.Pointer<ffi.Char> current_version;
+  external ffi.Pointer<ffi.Char> channel;
+  external ffi.Pointer<ffi.Char> platform;
+  external ffi.Pointer<ffi.Char> arch;
+  external ffi.Pointer<ffi.Char> auth_token;
+  external ffi.Pointer<distributor_http_header> headers;
+  @ffi.Size()
+  external int header_count;
+  @ffi.Int32()
+  external int auto_update;
+  @ffi.Int32()
+  external int allow_insecure_http;
+}
+
+final class distributor_remote_release extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+  external ffi.Pointer<ffi.Char> version;
+  external ffi.Pointer<ffi.Char> download_url;
+  external ffi.Pointer<ffi.Char> sha256;
+  external ffi.Pointer<ffi.Char> signature;
+  external ffi.Pointer<ffi.Char> key_id;
+  @ffi.Uint64()
+  external int download_size;
+  external ffi.Pointer<ffi.Char> notes;
+  external ffi.Pointer<ffi.Char> notes_url;
+  @ffi.Int32()
+  external int mandatory;
+  external ffi.Pointer<ffi.Char> min_app_version;
+  external ffi.Pointer<ffi.Char> min_os_version;
+  external ffi.Pointer<ffi.Char> current_version;
+  external ffi.Pointer<ffi.Char> platform;
+  external ffi.Pointer<ffi.Char> arch;
+  @ffi.Int32()
+  external int in_app_install_supported;
+  external ffi.Pointer<ffi.Char> auth_token;
+  external ffi.Pointer<distributor_http_header> headers;
+  @ffi.Size()
+  external int header_count;
+  external ffi.Pointer<ffi.Char> delta_url;
+  external ffi.Pointer<ffi.Char> delta_sha256;
+  @ffi.Uint64()
+  external int delta_size;
+  external ffi.Pointer<ffi.Char> delta_from_version;
 }
 
 final class distributor_install_info extends ffi.Struct {
@@ -96,6 +165,11 @@ final class distributor_install_info extends ffi.Struct {
   external int in_trial;
   @ffi.Int32()
   external int self_update_supported;
+  external ffi.Pointer<ffi.Char> install_kind;
+  @ffi.Int32()
+  external int auto_update;
+  external ffi.Pointer<ffi.Char> cli_name;
+  external ffi.Pointer<ffi.Char> cli_bin_dir;
 }
 
 final class distributor_update_info extends ffi.Struct {
@@ -110,6 +184,29 @@ final class distributor_update_info extends ffi.Struct {
   external ffi.Pointer<ffi.Char> notes_url;
   @ffi.Uint64()
   external int download_size;
+  external ffi.Pointer<ffi.Char> download_url;
+  external ffi.Pointer<ffi.Char> current_version;
+  @ffi.Int32()
+  external int in_app_install_supported;
+  @ffi.Int32()
+  external int using_delta;
+}
+
+final class distributor_user_paths extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+  external ffi.Pointer<ffi.Char> data_dir;
+  external ffi.Pointer<ffi.Char> config_dir;
+  external ffi.Pointer<ffi.Char> cache_dir;
+}
+
+final class distributor_uninstall_options extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+  @ffi.Int32()
+  external int remove_desktop_integration;
+  @ffi.Uint32()
+  external int exit_timeout_seconds;
 }
 
 final class distributor_apply_options extends ffi.Struct {
@@ -304,5 +401,130 @@ external int distributor_mark_healthy(
   ffi.Pointer<ffi.Int32> out_changed,
 );
 
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_check_options>)>()
+external void distributor_check_options_init(
+  ffi.Pointer<distributor_check_options> options,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_check_options>,
+      ffi.Pointer<distributor_update_info>,
+    )>()
+external int distributor_check_with_options(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_check_options> options,
+  ffi.Pointer<distributor_update_info> out_info,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_remote_release>)>()
+external void distributor_remote_release_init(
+  ffi.Pointer<distributor_remote_release> release,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_remote_release>,
+      ffi.Pointer<distributor_update_info>,
+    )>()
+external int distributor_evaluate_update(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_remote_release> release,
+  ffi.Pointer<distributor_update_info> out_info,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_check_options>,
+      ffi.Pointer<ffi.NativeFunction<distributor_complete_fn_native>>,
+      ffi.Pointer<ffi.Void>,
+      ffi.Pointer<ffi.Pointer<distributor_operation>>,
+    )>()
+external int distributor_check_async_with_options(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_check_options> options,
+  ffi.Pointer<ffi.NativeFunction<distributor_complete_fn_native>> on_complete,
+  ffi.Pointer<ffi.Void> user_data,
+  ffi.Pointer<ffi.Pointer<distributor_operation>> out_operation,
+);
+
 @ffi.Native<ffi.Int32 Function(ffi.Pointer<distributor_context>)>()
 external int distributor_rollback(ffi.Pointer<distributor_context> context);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_user_paths>)>()
+external void distributor_user_paths_init(
+  ffi.Pointer<distributor_user_paths> paths,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_user_paths>,
+    )>()
+external int distributor_get_user_paths(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_user_paths> out_paths,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<ffi.Char>,
+      ffi.Pointer<distributor_user_paths>,
+    )>()
+external int distributor_get_user_paths_for_app(
+  ffi.Pointer<ffi.Char> app_id,
+  ffi.Pointer<distributor_user_paths> out_paths,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_user_paths>)>()
+external void distributor_user_paths_free(
+  ffi.Pointer<distributor_user_paths> paths,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<ffi.Int32>,
+    )>()
+external int distributor_get_auto_update(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<ffi.Int32> out_enabled,
+);
+
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<distributor_context>, ffi.Int32)>()
+external int distributor_set_auto_update(
+  ffi.Pointer<distributor_context> context,
+  int enabled,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_uninstall_options>)>()
+external void distributor_uninstall_options_init(
+  ffi.Pointer<distributor_uninstall_options> options,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_uninstall_options>,
+    )>()
+external int distributor_uninstall(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_uninstall_options> options,
+);
+
+@ffi.Native<
+    ffi.Size Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<ffi.Int32>,
+      ffi.Pointer<ffi.Char>,
+      ffi.Size,
+    )>()
+external int distributor_pop_log(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<ffi.Int32> out_level,
+  ffi.Pointer<ffi.Char> buffer,
+  int capacity,
+);

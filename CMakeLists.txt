@@ -1,19 +1,29 @@
 cmake_minimum_required(VERSION 3.30)
 
 if(CMAKE_HOST_APPLE AND NOT DEFINED CMAKE_OSX_DEPLOYMENT_TARGET AND "$ENV{MACOSX_DEPLOYMENT_TARGET}" STREQUAL "")
-    set(CMAKE_OSX_DEPLOYMENT_TARGET "12.0" CACHE STRING "Minimum macOS deployment target")
+    # Apple libc++ gates std::format / floating-point std::to_chars on macOS 13.3+.
+    set(CMAKE_OSX_DEPLOYMENT_TARGET "13.3" CACHE STRING "Minimum macOS deployment target")
 endif()
 
 include(cmake/DistributorVcpkg.cmake)
 
-project(Distributor VERSION 0.1.0 LANGUAGES C CXX)
+project(Distributor VERSION 1.0.3 LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     message(FATAL_ERROR "In-source builds are disabled; use a preset (cmake --preset linux-x64-debug).")
 endif()
 
-set(CMAKE_CXX_STANDARD 26)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(DISTRIBUTOR_CXX_STANDARD_LABEL "26")
+if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+    set(CMAKE_CXX_STANDARD 26)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+elseif(MSVC)
+    # CMake does not map cxx_std_26 for MSVC yet; internal C++ targets pass
+    # /std:c++latest via distributor_foundation to avoid D9025 overrides.
+else()
+    set(CMAKE_CXX_STANDARD 26)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -45,7 +55,7 @@ distributor_assert_vcpkg_target(unofficial-sodium::sodium)
 distributor_assert_vcpkg_target(nlohmann_json::nlohmann_json)
 
 set(DISTRIBUTOR_HTTP_BACKEND "none")
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     find_package(CURL CONFIG REQUIRED)
     distributor_assert_vcpkg_target(CURL::libcurl)
     set(DISTRIBUTOR_HTTP_BACKEND "curl")
@@ -55,6 +65,7 @@ if(DISTRIBUTOR_BUILD_CLI)
     find_package(yaml-cpp CONFIG REQUIRED)
     find_package(ZLIB REQUIRED)
     distributor_assert_vcpkg_target(yaml-cpp::yaml-cpp)
+    distributor_assert_vcpkg_target(ZLIB::ZLIB)
 endif()
 
 add_subdirectory(src)

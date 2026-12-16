@@ -140,3 +140,36 @@ TEST_CASE("state lock serialises writers", "[core][state]") {
     REQUIRE_FALSE(second);
     CHECK(second.error().code == Errc::busy);
 }
+
+TEST_CASE("default install root is strictly disjoint from user data, config and cache directories", "[core][paths]") {
+    const auto install_root = default_install_root("com.example.minicut");
+    const auto paths = user_paths_for("com.example.minicut");
+    REQUIRE(install_root);
+    REQUIRE(paths);
+    const std::string root_str = fs::to_utf8(*install_root);
+    const std::string data_str = fs::to_utf8(paths->data_dir);
+    const std::string cfg_str = fs::to_utf8(paths->config_dir);
+    const std::string cache_str = fs::to_utf8(paths->cache_dir);
+    CHECK(root_str != data_str);
+    CHECK(root_str != cfg_str);
+    CHECK(root_str != cache_str);
+    // Neither directory may be nested inside the other.
+    CHECK_FALSE(data_str.starts_with(root_str + "/"));
+    CHECK_FALSE(root_str.starts_with(data_str + "/"));
+    CHECK_FALSE(cfg_str.starts_with(root_str + "/"));
+    CHECK_FALSE(cache_str.starts_with(root_str + "/"));
+    CHECK(user_paths_for("../bad").error().code == Errc::invalid_argument);
+}
+
+TEST_CASE("auto_update policy defaults to false and persists cleanly", "[core][state]") {
+    auto s = base_state();
+    CHECK_FALSE(s.auto_update);
+    auto roundtrip = parse_state(serialize_state(s));
+    REQUIRE(roundtrip);
+    CHECK_FALSE(roundtrip->auto_update);
+
+    s.auto_update = true;
+    auto enabled = parse_state(serialize_state(s));
+    REQUIRE(enabled);
+    CHECK(enabled->auto_update);
+}

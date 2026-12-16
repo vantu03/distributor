@@ -32,6 +32,8 @@ struct LinuxPackageOptions {
     std::string arch;        // "x64" or "arm64"
     std::string entry;       // main executable relative to input_dir
     std::string icon;        // optional icon relative to input_dir
+    std::string cli_name;    // optional CLI command symlinked into /usr/bin/<cli_name>
+    std::string cli_entry;   // optional CLI executable relative to input_dir
     ZstdOptions zstd;
     std::int64_t mtime = 0;
 };
@@ -75,5 +77,11 @@ struct AppImageOptions {
     std::filesystem::path runtime_binary;  // AppImage/type2-runtime ELF binary
 };
 [[nodiscard]] Result<LinuxPackageResult> create_appimage(const AppImageOptions& options, const CancelToken& cancel);
+
+// Clean-room portable ZIP archive (DEFLATE via zlib + CRC32) for Windows/macOS/Linux.
+[[nodiscard]] Result<LinuxPackageResult> create_portable_zip(const std::filesystem::path& input_dir,
+                                                             const std::filesystem::path& output_file,
+                                                             std::string_view top_dir, std::string_view os,
+                                                             const CancelToken& cancel);
 
 }  // namespace distributor::package

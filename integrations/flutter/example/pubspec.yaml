@@ -1,0 +1,13 @@
+name: distributor_flutter_example
+description: Headless example demonstrating distributor_flutter update checks.
+publish_to: none
+
+environment:
+  sdk: ^3.14.0
+  flutter: '>=3.24.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  distributor_flutter:
+    path: ../

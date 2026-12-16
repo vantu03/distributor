@@ -18,18 +18,50 @@ if(NOT EXISTS "${STAGE}/share/Distributor/sdk-manifest.json")
     message(FATAL_ERROR "sdk-manifest.json missing from installed SDK")
 endif()
 
+set(_cross "@CMAKE_CROSSCOMPILING@")
+set(_emu "@CMAKE_CROSSCOMPILING_EMULATOR@")
+set(_chainload "@VCPKG_CHAINLOAD_TOOLCHAIN_FILE@")
+
+if(_cross AND _emu)
+    if("$ENV{QEMU_LD_PREFIX}" STREQUAL "" AND EXISTS "/usr/aarch64-linux-gnu")
+        set(ENV{QEMU_LD_PREFIX} "/usr/aarch64-linux-gnu")
+    endif()
+endif()
+
 # Verify the installed CLI works from the relocated prefix and finds its stubs.
-if(EXISTS "${STAGE}/bin/distributor")
-    execute_process(COMMAND "${STAGE}/bin/distributor" --version RESULT_VARIABLE vrc)
-    if(NOT vrc EQUAL 0)
-        message(FATAL_ERROR "installed distributor CLI failed --version")
+if(EXISTS "${STAGE}/bin/distributor@CMAKE_EXECUTABLE_SUFFIX@")
+    if(NOT _cross OR _emu)
+        execute_process(COMMAND ${_emu} "${STAGE}/bin/distributor@CMAKE_EXECUTABLE_SUFFIX@" --version RESULT_VARIABLE vrc)
+        if(NOT vrc EQUAL 0)
+            message(FATAL_ERROR "installed distributor CLI failed --version")
+        endif()
+    else()
+        message(STATUS "Cross-compiling without emulator; skipping execution of installed distributor CLI")
     endif()
 endif()
 
 # Configure and build consumer WITHOUT vcpkg or source tree references.
+set(_cfg_args
+    -G "@CMAKE_GENERATOR@"
+    -S "${CONSUMER_SRC}"
+    -B "${CONSUMER_BUILD}"
+    "-DCMAKE_PREFIX_PATH=${STAGE}")
+if(NOT "@CMAKE_BUILD_TYPE@" STREQUAL "")
+    list(APPEND _cfg_args "-DCMAKE_BUILD_TYPE=@CMAKE_BUILD_TYPE@")
+endif()
+if(_cross AND NOT _chainload STREQUAL "")
+    list(APPEND _cfg_args "-DCMAKE_TOOLCHAIN_FILE=${_chainload}")
+    list(APPEND _cfg_args "-DCMAKE_FIND_ROOT_PATH=${STAGE}")
+else()
+    if(NOT "@CMAKE_C_COMPILER@" STREQUAL "")
+        list(APPEND _cfg_args "-DCMAKE_C_COMPILER=@CMAKE_C_COMPILER@")
+    endif()
+    if(NOT "@CMAKE_CXX_COMPILER@" STREQUAL "")
+        list(APPEND _cfg_args "-DCMAKE_CXX_COMPILER=@CMAKE_CXX_COMPILER@")
+    endif()
+endif()
 execute_process(
-    COMMAND "@CMAKE_COMMAND@" -S "${CONSUMER_SRC}" -B "${CONSUMER_BUILD}"
-        "-DCMAKE_PREFIX_PATH=${STAGE}"
+    COMMAND "@CMAKE_COMMAND@" ${_cfg_args}
     RESULT_VARIABLE crc)
 if(NOT crc EQUAL 0)
     message(FATAL_ERROR "consumer configure failed (${crc})")
@@ -42,9 +74,21 @@ if(NOT brc EQUAL 0)
     message(FATAL_ERROR "consumer build failed (${brc})")
 endif()
 
+if(WIN32)
+    file(TO_NATIVE_PATH "${STAGE}/bin" _stage_bin_native)
+    set(ENV{PATH} "${_stage_bin_native};$ENV{PATH}")
+endif()
+
 foreach(exe c_consumer cpp_consumer)
-    execute_process(COMMAND "${CONSUMER_BUILD}/${exe}" RESULT_VARIABLE rrc)
-    if(NOT rrc EQUAL 0)
-        message(FATAL_ERROR "${exe} failed (${rrc})")
+    if(NOT _cross OR _emu)
+        execute_process(COMMAND ${_emu} "${CONSUMER_BUILD}/${exe}@CMAKE_EXECUTABLE_SUFFIX@" RESULT_VARIABLE rrc)
+        if(NOT rrc EQUAL 0)
+            message(FATAL_ERROR "${exe} failed (${rrc})")
+        endif()
+    else()
+        if(NOT EXISTS "${CONSUMER_BUILD}/${exe}@CMAKE_EXECUTABLE_SUFFIX@")
+            message(FATAL_ERROR "${exe} was not produced")
+        endif()
+        message(STATUS "Cross-compiling without emulator; verified ${exe} compiled and linked cleanly")
     endif()
 endforeach()

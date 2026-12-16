@@ -171,7 +171,7 @@ Result<Manifest> parse_manifest(std::string_view payload) {
             DIST_ASSIGN(m.created, platform::parse_rfc3339(c->get<std::string>()));
         }
         if (!is_valid_app_id(m.app_id)) return fail(Errc::corrupt, "manifest: invalid app id");
-        if (!platform::is_supported_os(m.os) || !platform::is_supported_arch(m.arch)) {
+        if (!platform::is_supported_package_arch(m.os, m.arch)) {
             return fail(Errc::corrupt, "manifest: unsupported platform " + m.os + "/" + m.arch);
         }
         const auto& files = j.at("files");
@@ -273,7 +273,7 @@ Result<std::vector<FileEntry>> scan_tree(const stdfs::path& root, std::string_vi
 
 Result<PackResult> create_package(const PackOptions& o, const crypto::SecretKey& release_key, const CancelToken& cancel) {
     if (!is_valid_app_id(o.app_id)) return fail(Errc::invalid_argument, "invalid app id: " + o.app_id);
-    if (!platform::is_supported_os(o.os) || !platform::is_supported_arch(o.arch)) {
+    if (!platform::is_supported_package_arch(o.os, o.arch)) {
         return fail(Errc::invalid_argument, "unsupported target " + o.os + "/" + o.arch);
     }
     Manifest m;

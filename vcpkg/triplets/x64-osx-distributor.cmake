@@ -1,10 +1,10 @@
-# Distributor triplet: macOS x64, deployment target 12.0, static archives only.
+# Distributor triplet: macOS x64, deployment target 13.3 (libc++ std::format floor), static archives only.
 set(VCPKG_TARGET_ARCHITECTURE x64)
 set(VCPKG_CRT_LINKAGE dynamic)
 set(VCPKG_LIBRARY_LINKAGE static)
 set(VCPKG_CMAKE_SYSTEM_NAME Darwin)
 set(VCPKG_OSX_ARCHITECTURES x86_64)
-set(VCPKG_OSX_DEPLOYMENT_TARGET 12.0)
+set(VCPKG_OSX_DEPLOYMENT_TARGET 13.3)
 set(ENV{MACOSX_DEPLOYMENT_TARGET} "${VCPKG_OSX_DEPLOYMENT_TARGET}")
 set(VCPKG_C_FLAGS "-fvisibility=hidden")
 set(VCPKG_CXX_FLAGS "-fvisibility=hidden")

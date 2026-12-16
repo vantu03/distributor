@@ -1,8 +1,11 @@
 # Verifies that libdistributor.so exports ONLY the symbols listed in
 # distributor.map and does not leak C++ STL, zstd, libsodium, or libcurl
 # symbols or development RPATHs.
+if(NOT NM)
+    set(NM nm)
+endif()
 execute_process(
-    COMMAND nm -D --defined-only --format=posix "${LIBRARY}"
+    COMMAND "${NM}" -D --defined-only --format=posix "${LIBRARY}"
     RESULT_VARIABLE rc
     OUTPUT_VARIABLE out
     ERROR_VARIABLE err)
@@ -56,4 +59,17 @@ foreach(line IN LISTS rlines)
         endif()
     endif()
 endforeach()
+if(EXPECTED_MACHINE)
+    execute_process(
+        COMMAND readelf -h "${LIBRARY}"
+        RESULT_VARIABLE hrc
+        OUTPUT_VARIABLE hout)
+    if(NOT hrc EQUAL 0)
+        message(FATAL_ERROR "readelf -h failed")
+    endif()
+    string(FIND "${hout}" "${EXPECTED_MACHINE}" _mpos)
+    if(_mpos EQUAL -1)
+        message(FATAL_ERROR "ELF machine mismatch in ${LIBRARY} (expected '${EXPECTED_MACHINE}'):\n${hout}")
+    endif()
+endif()
 message(STATUS "ABI audit passed: ${actual}")

@@ -146,7 +146,9 @@ TEST_CASE("packages round-trip with permissions, symlinks and verification", "[p
     CHECK(last == manifest->total_bytes());
     CHECK(test::read(dir / "out" / "lib" / "libx.so.1") == std::string(200000, 'L'));
     CHECK(std::filesystem::read_symlink(dir / "out" / "lib" / "libx.so") == "libx.so.1");
+#if !defined(_WIN32)
     CHECK((*fs::get_permissions(dir / "out" / "app") & 0111) != 0);
+#endif
     CHECK(verify_tree(dir / "out", *manifest));
 
     // Identical inputs produce byte-identical packages (reproducibility).
@@ -344,4 +346,13 @@ TEST_CASE("PE certificate table offsets are parsed from the optional header", "[
     std::memcpy(pe.data() + lfanew + 24 + 112 + 36, &cert_size, 4);
     CHECK(pe_certificate_table_offset(pe, 5200) == 5000u);
     CHECK_FALSE(pe_certificate_table_offset(pe, 5100));  // table beyond end of file
+
+    // Crafted PE e_lfanew near UINT32_MAX must not wrap 32-bit arithmetic or read out of bounds.
+    std::vector<std::byte> bad_pe(1024, std::byte{0});
+    bad_pe[0] = std::byte{'M'};
+    bad_pe[1] = std::byte{'Z'};
+    for (const std::uint32_t bad_lfanew : {0xFFFFFFF0u, 0xFFFFFFEAu, 0xFFFFFFFFu, 0x80000000u}) {
+        std::memcpy(bad_pe.data() + 0x3c, &bad_lfanew, 4);
+        CHECK_FALSE(pe_certificate_table_offset(bad_pe, 4096));
+    }
 }

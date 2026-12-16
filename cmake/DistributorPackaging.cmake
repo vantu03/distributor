@@ -11,12 +11,12 @@ elseif(APPLE)
     set(_os_slug "macos")
 endif()
 set(_arch_slug "x64")
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$" OR VCPKG_TARGET_TRIPLET MATCHES "^arm64-")
     set(_arch_slug "arm64")
 endif()
 
 # Install native stubs and CLI alongside libdistributor.
-install(TARGETS distributor-launcher distributor-updater
+install(TARGETS distributor-launcher distributor-cli-shim distributor-updater
     RUNTIME DESTINATION "${CMAKE_INSTALL_LIBDIR}/distributor/stubs/${_os_slug}-${_arch_slug}")
 if(TARGET distributor)
     install(TARGETS distributor RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
@@ -82,7 +82,7 @@ string(JSON _manifest SET "${_manifest}" abi_version "1")
 string(JSON _manifest SET "${_manifest}" git_revision "\"${_git_rev}\"")
 string(JSON _manifest SET "${_manifest}" os "\"${_os_slug}\"")
 string(JSON _manifest SET "${_manifest}" arch "\"${_arch_slug}\"")
-string(JSON _manifest SET "${_manifest}" cxx_standard "\"${CMAKE_CXX_STANDARD}\"")
+string(JSON _manifest SET "${_manifest}" cxx_standard "\"${DISTRIBUTOR_CXX_STANDARD_LABEL}\"")
 string(JSON _manifest SET "${_manifest}" compiler "\"${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}\"")
 string(JSON _manifest SET "${_manifest}" vcpkg_triplet "\"${VCPKG_TARGET_TRIPLET}\"")
 string(JSON _manifest SET "${_manifest}" vcpkg_baseline "\"${_vcpkg_baseline}\"")

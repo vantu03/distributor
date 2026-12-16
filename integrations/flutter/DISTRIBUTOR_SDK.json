@@ -1,0 +1,49 @@
+{
+  "version": "1.0.3",
+  "abiVersion": 1,
+  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.3",
+  "targets": {
+    "linux-x64": {
+      "archive": "distributor-sdk-1.0.3-linux-x64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.so.1",
+      "archiveSize": 1818064,
+      "archiveSha256": "be4c1ffb1aa3f2250761eef15dce17e1cd064e8c6712a5ce6317f0a9885087a7",
+      "librarySha256": "250579bb5aa2e7536e0085ab2196f1f5bddb7f042d1ccf312bb02761f218169e"
+    },
+    "linux-arm64": {
+      "archive": "distributor-sdk-1.0.3-linux-arm64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.so.1",
+      "archiveSize": 1663398,
+      "archiveSha256": "6ead6f5f0e1d28282cf2648189a2f3e11ab2c3f56339d622fb63a017f0781ba7",
+      "librarySha256": "76067c32d376a1326bc3a37dd470a34c432e3b6b18f1011f227edffecb25bd76"
+    },
+    "macos-arm64": {
+      "archive": "distributor-sdk-1.0.3-macos-arm64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.1.dylib",
+      "archiveSize": 1045707,
+      "archiveSha256": "194cae249d2c709f76b2a6a052212129bf1cd5901c05302bee02bf34a0b90d40",
+      "librarySha256": "06623d31cb2ce193bb615ac6587b4272d8e85512e17abcbfa47fe370286c6903"
+    },
+    "macos-x64": {
+      "archive": "distributor-sdk-1.0.3-macos-x64.tar.gz",
+      "libraryRelativePath": "lib/libdistributor.1.dylib",
+      "archiveSize": 1226585,
+      "archiveSha256": "e91314a8dc9002895449b0326b5ed53ff330b5c13dc8aba654486ab38bb7ce27",
+      "librarySha256": "57681e59f14b159bae56a61031355e19ffc0917095d7a794f776d67d5faa4b80"
+    },
+    "windows-x64": {
+      "archive": "distributor-sdk-1.0.3-windows-x64.zip",
+      "libraryRelativePath": "bin/distributor.dll",
+      "archiveSize": 781007,
+      "archiveSha256": "12e841fdbc5e3941636c28bbaa9f1c00e1408fea1d52b354b6361e998248d2de",
+      "librarySha256": "ea36a0e42f303ba61c1ae27653859ef1c848cb0cf08101b0e0970f72a6a9ed3d"
+    },
+    "windows-arm64": {
+      "archive": "distributor-sdk-1.0.3-windows-arm64.zip",
+      "libraryRelativePath": "bin/distributor.dll",
+      "archiveSize": 707244,
+      "archiveSha256": "96864185106c7e9b854d4da91eb312f0ffdf4fd025a0c005776b916baacf8d62",
+      "librarySha256": "4c2661d1d06e7ca2ad786e997f035880d0871153b0625ad970cbc9f58badea40"
+    }
+  }
+}

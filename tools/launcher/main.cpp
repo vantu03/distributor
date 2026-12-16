@@ -21,7 +21,10 @@
 #include <format>
 #include <thread>
 
-#if !defined(_WIN32)
+#if defined(_WIN32)
+#include <windows.h>
+#include <shellapi.h>
+#else
 #include <unistd.h>
 #endif
 
@@ -45,10 +48,10 @@ Result<core::LaunchDecision> decide(const core::Layout& layout, core::InstallSta
 }
 
 process::SpawnOptions command_for(const core::Layout& layout, const core::InstallState& state, std::string_view version,
-                                  int argc, char** argv) {
+                                  const std::vector<std::string>& args) {
     process::SpawnOptions o;
     o.executable = layout.version_dir(version) / fs::from_utf8(state.entry);
-    for (int i = 1; i < argc; ++i) o.args.emplace_back(argv[i]);
+    o.args = args;
     o.working_directory = layout.version_dir(version);
     o.env = {{"DISTRIBUTOR_INSTALL_ROOT", fs::to_utf8(layout.root)},
              {"DISTRIBUTOR_VERSION", std::string(version)},
@@ -66,7 +69,11 @@ process::SpawnOptions command_for(const core::Layout& layout, const core::Instal
     std::exit(0);
 #else
     for (const auto& [k, v] : o.env) ::setenv(k.c_str(), v.c_str(), 1);
-    if (o.working_directory) (void)::chdir(o.working_directory->c_str());
+    if (o.working_directory) {
+        if (::chdir(o.working_directory->c_str()) != 0) {
+            report(std::format("warning: chdir({}) failed: {}", o.working_directory->string(), std::strerror(errno)));
+        }
+    }
     std::vector<std::string> storage{o.executable.string()};
     for (const auto& a : o.args) storage.push_back(a);
     std::vector<char*> argv;
@@ -83,9 +90,7 @@ bool still_in_trial(const core::Layout& layout, std::string_view version) {
     return s && s->trial && s->trial->version == version && s->current == version;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run_launcher(const std::vector<std::string>& args) {
     auto exe = process::current_executable();
     if (!exe) {
         report(exe.error().describe());
@@ -102,17 +107,17 @@ int main(int argc, char** argv) {
         report(std::format("version {} failed its trial; running {} instead", decision->rolled_back_from,
                            decision->version));
     }
-    if (!decision->in_trial) exec_or_exit(command_for(layout, state, decision->version, argc, argv));
+    if (!decision->in_trial) exec_or_exit(command_for(layout, state, decision->version, args));
 
     // Supervised trial run.
-    auto child = process::spawn(command_for(layout, state, decision->version, argc, argv));
+    auto child = process::spawn(command_for(layout, state, decision->version, args));
     if (!child) {
         report(child.error().describe());
         auto lock = core::lock_state(layout);
         auto s = core::load_state(layout);
         if (lock && s && core::rollback_trial(*s, "could not be started: " + child.error().message)) {
             (void)core::save_state(layout, *s);
-            exec_or_exit(command_for(layout, *s, s->current, argc, argv));
+            exec_or_exit(command_for(layout, *s, s->current, args));
         }
         return exit_launch_failed;
     }
@@ -131,7 +136,7 @@ int main(int argc, char** argv) {
                         report(std::format("version {} exited with code {} during its trial; rolled back to {}",
                                            *failed, exit_code, s->current));
                         lock = std::unexpected(Error{});
-                        exec_or_exit(command_for(layout, *s, s->current, argc, argv));
+                        exec_or_exit(command_for(layout, *s, s->current, args));
                     }
                 }
             }
@@ -148,3 +153,27 @@ int main(int argc, char** argv) {
     return code ? *code : 0;
 #endif
 }
+
+}  // namespace
+
+#if defined(_WIN32)
+int WINAPI WinMain(HINSTANCE, HINSTANCE, LPSTR, int) {
+    // Defend against DLL sideloading when launched from untrusted folders.
+    ::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    int argc = 0;
+    LPWSTR* wargv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
+    std::vector<std::string> args;
+    if (wargv) {
+        for (int i = 1; i < argc; ++i) args.push_back(fs::to_utf8(std::filesystem::path(wargv[i])));
+        ::LocalFree(wargv);
+    }
+    return run_launcher(args);
+}
+#else
+int main(int argc, char** argv) {
+    std::vector<std::string> args;
+    args.reserve(argc > 1 ? static_cast<std::size_t>(argc - 1) : 0);
+    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    return run_launcher(args);
+}
+#endif

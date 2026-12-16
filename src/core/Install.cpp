@@ -5,6 +5,9 @@
 #include "foundation/Fs.hpp"
 
 #include <format>
+#if defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace distributor::core {
 
@@ -50,7 +53,8 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
     DIST_ASSIGN(const package::Root root, package::verify_initial_root(o.root_metadata));
     DIST_TRY(package::check_not_expired(root.expires, platform::unix_now(), "root metadata"));
     DIST_ASSIGN(const package::Manifest manifest, package::read_manifest(o.package, root));
-    if (manifest.os != platform::current_os() || manifest.arch != platform::current_arch()) {
+    if (manifest.os != platform::current_os() ||
+        !platform::is_arch_compatible(manifest.os, manifest.arch, platform::current_arch())) {
         return fail(Errc::incompatible, std::format("package targets {}/{}, this system is {}/{}", manifest.os,
                                                     manifest.arch, platform::current_os(), platform::current_arch()));
     }
@@ -123,6 +127,49 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
     if (!o.launcher_binary.empty()) DIST_TRY(copy_prefix(o.launcher_binary, layout.launcher(launcher_name), 0));
     if (!o.updater_binary.empty()) DIST_TRY(copy_prefix(o.updater_binary, layout.updater(), o.updater_binary_size));
 
+    // Optional CLI shim installation (<root>/bin/<cli_name>[.exe]).
+    // Completely skipped when no CLI entry is configured or --no-cli is passed.
+    std::string cli_name;
+    std::string cli_entry;
+    std::string cli_link;
+    if (o.install_cli && !o.cli_entry.empty()) {
+        DIST_TRY(package::validate_relative_path(o.cli_entry, manifest.os));
+        const stdfs::path cli_target = final_dir / fs::from_utf8(o.cli_entry);
+        if (!stdfs::is_regular_file(cli_target, ec)) {
+            return fail(Errc::not_found, "CLI executable '" + o.cli_entry + "' not found in package");
+        }
+        cli_entry = o.cli_entry;
+        cli_name = o.cli_name.empty() ? fs::to_utf8(fs::from_utf8(cli_entry).stem()) : o.cli_name;
+        if (!is_valid_cli_name(cli_name)) {
+            return fail(Errc::invalid_argument, "invalid CLI command name '" + cli_name + "'");
+        }
+        if (existing && !existing->cli_name.empty() && existing->cli_name != cli_name) {
+            if (!existing->cli_link.empty()) {
+                (void)integration::unregister_cli_link(fs::from_utf8(existing->cli_link),
+                                                       layout.cli_shim(existing->cli_name));
+            }
+            stdfs::remove(layout.cli_shim(existing->cli_name), ec);
+        }
+        if (!o.cli_shim_binary.empty()) {
+            DIST_TRY(fs::create_directories(layout.bin_dir()));
+            const stdfs::path shim_path = layout.cli_shim(cli_name);
+            DIST_TRY(copy_prefix(o.cli_shim_binary, shim_path, 0));
+            if (o.desktop_integration || o.cli_link_dir.has_value()) {
+                if (auto linked = integration::register_cli_link(cli_name, shim_path, o.cli_link_dir); linked) {
+                    if (!linked->empty()) cli_link = fs::to_utf8(*linked);
+                } else {
+                    log(o.logger, LogLevel::warning, "CLI symlink registration skipped: " + linked.error().describe());
+                }
+            }
+        }
+    } else if (existing && !existing->cli_name.empty()) {
+        if (!existing->cli_link.empty()) {
+            (void)integration::unregister_cli_link(fs::from_utf8(existing->cli_link),
+                                                   layout.cli_shim(existing->cli_name));
+        }
+        (void)fs::remove_all(layout.bin_dir());
+    }
+
     // Trust: a newer trusted root already on disk is never replaced by an
     // older one shipped in an installer.
     bool write_root = true;
@@ -142,6 +189,9 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
     s.arch = manifest.arch;
     s.launcher = launcher_name;
     s.entry = manifest.entry;
+    s.cli_name = cli_name;
+    s.cli_entry = cli_entry;
+    s.cli_link = cli_link;
     if (!o.source_url.empty() || !existing) s.source_url = o.source_url;
     s.install_kind = "distributor";
     if (upgraded) {
@@ -166,8 +216,13 @@ Result<InstallResult> install(const InstallOptions& o, const CancelToken& cancel
         entry.launcher = layout.launcher(launcher_name);
         entry.uninstaller = layout.updater();
         entry.version = version;
+        entry.publisher = o.publisher;
         if (!o.icon.empty()) {
-            if (auto ok = package::validate_relative_path(o.icon, manifest.os); ok) entry.icon = final_dir / fs::from_utf8(o.icon);
+            if (auto ok = package::validate_relative_path(o.icon, manifest.os); ok) {
+                const stdfs::path icon_candidate = final_dir / fs::from_utf8(o.icon);
+                std::error_code iec;
+                if (stdfs::is_regular_file(icon_candidate, iec)) entry.icon = icon_candidate;
+            }
         }
         if (auto size = fs::directory_size(final_dir); size) entry.estimated_size = *size;
         if (auto reg = integration::register_application(entry); !reg) {
@@ -184,11 +239,14 @@ Result<> uninstall(const UninstallOptions& o) {
     auto update_lock = fs::FileLock::try_acquire(o.layout.update_lock());
     if (!update_lock) return fail(Errc::busy, "an update is in progress; try again later");
     if (o.remove_desktop_integration) (void)integration::unregister_application(s.app_id);
+    if (!s.cli_link.empty() && !s.cli_name.empty()) {
+        (void)integration::unregister_cli_link(fs::from_utf8(s.cli_link), o.layout.cli_shim(s.cli_name));
+    }
     // Delete the commit point first: a half-removed tree is then no longer
     // considered an installation.
     std::error_code ec;
     stdfs::remove(o.layout.state_file(), ec);
-    for (const auto& dir : {o.layout.versions_dir(), o.layout.cache_dir(), o.layout.trust_dir()}) {
+    for (const auto& dir : {o.layout.versions_dir(), o.layout.cache_dir(), o.layout.trust_dir(), o.layout.bin_dir()}) {
         DIST_TRY(fs::remove_all(dir));
     }
     stdfs::remove(o.layout.launcher(s.launcher), ec);
@@ -198,6 +256,19 @@ Result<> uninstall(const UninstallOptions& o) {
     update_lock = fs::FileLock{};
     DIST_TRY(fs::remove_all(o.layout.state_dir()));
     stdfs::remove(o.layout.root, ec);  // only if now empty
+#else
+    lock = {};
+    update_lock = fs::FileLock{};
+    (void)fs::remove_all(o.layout.state_dir());
+    // When running from inside <root>, updater.exe cannot delete itself while
+    // executing; try immediate removal first and schedule deletion on reboot
+    // as a fallback so no leftover directory remains.
+    if (!stdfs::remove(o.layout.updater(), ec)) {
+        ::MoveFileExW(o.layout.updater().c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
+    if (!stdfs::remove(o.layout.root, ec)) {
+        ::MoveFileExW(o.layout.root.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+    }
 #endif
     return {};
 }

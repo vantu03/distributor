@@ -8,10 +8,12 @@
 #include "foundation/Fs.hpp"
 
 #include <windows.h>
+#include <objbase.h>
+#include <shobjidl.h>
+#include <shlobj.h>
+#include <propsys.h>
 #include <propkey.h>
 #include <propvarutil.h>
-#include <shlobj.h>
-#include <shobjidl.h>
 
 #include <format>
 
@@ -104,6 +106,7 @@ Result<> register_application(const DesktopEntry& e) {
     if (!e.publisher.empty()) set_reg_sz(key, L"Publisher", fs::from_utf8(e.publisher).wstring());
     set_reg_sz(key, L"InstallLocation", e.launcher.parent_path().wstring());
     set_reg_sz(key, L"DisplayIcon", (e.icon.empty() ? e.launcher : e.icon).wstring() + L",0");
+    set_reg_sz(key, L"DistributorShortcutPath", lnk.wstring());
     const std::wstring root_arg = L"\"" + e.uninstaller.wstring() + L"\" uninstall --root \"" +
                                   e.launcher.parent_path().wstring() + L"\"";
     set_reg_sz(key, L"UninstallString", root_arg);
@@ -116,9 +119,33 @@ Result<> register_application(const DesktopEntry& e) {
 }
 
 Result<> unregister_application(std::string_view app_id) {
-    ::RegDeleteTreeW(HKEY_CURRENT_USER, arp_key_path(app_id).c_str());
+    const std::wstring subkey = arp_key_path(app_id);
+    HKEY key = nullptr;
+    if (::RegOpenKeyExW(HKEY_CURRENT_USER, subkey.c_str(), 0, KEY_READ, &key) == ERROR_SUCCESS) {
+        wchar_t buf[32768];
+        DWORD type = 0;
+        DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+        if (::RegQueryValueExW(key, L"DistributorShortcutPath", nullptr, &type, reinterpret_cast<BYTE*>(buf),
+                               &bytes) == ERROR_SUCCESS &&
+            type == REG_SZ) {
+            buf[bytes / sizeof(wchar_t)] = L'\0';
+            std::error_code ec;
+            stdfs::remove(stdfs::path(buf), ec);
+        }
+        ::RegCloseKey(key);
+    }
+    ::RegDeleteTreeW(HKEY_CURRENT_USER, subkey.c_str());
     return {};
 }
+
+// Windows policy: never mutate HKCU\Environment\Path or broadcast
+// WM_SETTINGCHANGE. The CLI shim is placed cleanly inside <install_root>\bin\
+// so users or apps can copy/add the directory manually if desired.
+Result<stdfs::path> register_cli_link(std::string_view, const stdfs::path&, const std::optional<stdfs::path>&) {
+    return stdfs::path{};
+}
+
+Result<> unregister_cli_link(const stdfs::path&, const stdfs::path&) { return {}; }
 
 }  // namespace distributor::core::integration
 

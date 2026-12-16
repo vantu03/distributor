@@ -13,7 +13,13 @@ add_library(distributor_foundation STATIC
 )
 add_library(Distributor::Foundation ALIAS distributor_foundation)
 target_include_directories(distributor_foundation PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_compile_features(distributor_foundation PUBLIC cxx_std_26)
+if("cxx_std_26" IN_LIST CMAKE_CXX_COMPILE_FEATURES)
+    target_compile_features(distributor_foundation PUBLIC cxx_std_26)
+elseif(MSVC)
+    target_compile_options(distributor_foundation PUBLIC $<$<COMPILE_LANGUAGE:CXX>:/std:c++latest>)
+else()
+    target_compile_features(distributor_foundation PUBLIC cxx_std_26)
+endif()
 target_link_libraries(distributor_foundation PRIVATE unofficial-sodium::sodium)
 if(DISTRIBUTOR_HTTP_BACKEND STREQUAL "curl")
     target_link_libraries(distributor_foundation PRIVATE CURL::libcurl)
@@ -31,6 +37,7 @@ add_library(distributor_package STATIC
     package/Streams.cpp
     package/Tar.cpp
     package/Signing.cpp
+    package/CodeSign.cpp
     package/Metadata.cpp
     package/Package.cpp
     package/Delta.cpp
@@ -40,6 +47,9 @@ add_library(Distributor::Package ALIAS distributor_package)
 target_link_libraries(distributor_package
     PUBLIC Distributor::Foundation
     PRIVATE ${DISTRIBUTOR_ZSTD_TARGET} nlohmann_json::nlohmann_json)
+if(WIN32)
+    target_link_libraries(distributor_package PRIVATE wintrust)
+endif()
 distributor_set_warnings(distributor_package)
 
 add_library(distributor_core STATIC
@@ -59,12 +69,15 @@ target_link_libraries(distributor_core
 distributor_set_warnings(distributor_core)
 
 if(DISTRIBUTOR_BUILD_CLI)
-    # Packaging-only writers (DEB, RPM, SquashFS/AppImage). Never linked into
-    # libdistributor or the runtime launcher/updater stubs.
+    # Packaging-only writers (DEB, RPM, SquashFS/AppImage, ZIP, macOS Universal lipo).
+    # Never linked into libdistributor or the runtime launcher/updater stubs.
     add_library(distributor_packagers STATIC
         package/DebWriter.cpp
         package/RpmWriter.cpp
         package/SquashFs.cpp
+        package/ZipWriter.cpp
+        package/UniversalMacos.cpp
+        package/PeResources.cpp
     )
     add_library(Distributor::Packagers ALIAS distributor_packagers)
     target_link_libraries(distributor_packagers

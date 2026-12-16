@@ -10,17 +10,35 @@ and exported strictly through
 
 - **ISO C11 header:** Verified by `distributor_test_c_api_client` (`C_STANDARD 11`,
   `C_EXTENSIONS OFF`).
-- **27 exported symbols only:** Verified by `distributor.abi_symbols` using
+- **41 exported symbols only:** Verified by `distributor.abi_symbols` using
   `nm -D` and `readelf -d`. Zero C++ STL, `zstd`, `libsodium`, `libcurl`, or
   `Mbed TLS` symbols are exported; zero host paths appear in `RPATH`.
-- **Forward-compatible versioned structs:** Caller-filled structs begin with
-  `uint32_t struct_size` initialized via `*_init()`.
+- **Forward- and backward-compatible versioned structs:** Caller-filled structs
+  begin with `uint32_t struct_size` initialized via `*_init()`. Newer libraries
+  populate only fields fitting the caller's `struct_size`.
+- **Typed parameters — no forced JSON schema:** Callers can either let
+  Distributor fetch a feed via `distributor_check_with_options()` (`feed_url`,
+  `current_version`, `channel`, `platform`, `arch`, `auth_token`, custom HTTP
+  `headers`, `auto_update = 0`), **or** query their own backend API and pass
+  typed C parameters directly into `distributor_evaluate_update()`
+  (`distributor_remote_release`).
+- **Headless & check-only friendly:** Auto-update is OFF (`0`) by default
+  (`distributor_get_auto_update` / `distributor_set_auto_update`). On
+  unsupported or externally-managed platforms (`ios`, `android`, `web`, `deb`,
+  `rpm`, stores), checks still report `available` (`has_update`), `version`, and
+  `download_url` with `in_app_install_supported = 0` — Distributor never renders
+  UI or launches URLs.
+- **Isolated user data & uninstaller:** `distributor_get_user_paths()` and
+  `distributor_get_user_paths_for_app()` return `data_dir`, `config_dir`, and
+  `cache_dir` strictly outside `install_root`; `distributor_uninstall()` removes
+  only the installation root and preserves user data by default.
 - **No exceptions across C ABI:** Every entry point translates errors into
-  `distributor_status` codes plus thread-local `distributor_last_error()` and
-  per-operation `distributor_operation_error()` (safe for cross-thread Dart
-  `NativeCallable.listener` consumers).
-- **Explicit ownership:** Output strings inside `distributor_install_info` and
-  `distributor_update_info` are released by `distributor_*_free()`.
+  `distributor_status` codes plus thread-local `distributor_last_error()`,
+  per-operation `distributor_operation_error()`, and thread-safe buffered
+  `distributor_pop_log()`.
+- **Explicit ownership:** Output strings inside `distributor_install_info`,
+  `distributor_update_info`, and `distributor_user_paths` are released by
+  `distributor_*_free()`.
 
 ## CMake Native SDK Consumption (C, C++17+, Qt)
 

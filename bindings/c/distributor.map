@@ -15,9 +15,14 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_update_info_init;
     distributor_update_info_free;
     distributor_check;
+    distributor_check_options_init;
+    distributor_check_with_options;
+    distributor_remote_release_init;
+    distributor_evaluate_update;
     distributor_get_update_info;
     distributor_download;
     distributor_check_async;
+    distributor_check_async_with_options;
     distributor_download_async;
     distributor_operation_cancel;
     distributor_operation_wait;
@@ -27,6 +32,15 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_apply;
     distributor_mark_healthy;
     distributor_rollback;
+    distributor_user_paths_init;
+    distributor_get_user_paths;
+    distributor_get_user_paths_for_app;
+    distributor_user_paths_free;
+    distributor_get_auto_update;
+    distributor_set_auto_update;
+    distributor_uninstall_options_init;
+    distributor_uninstall;
+    distributor_pop_log;
   local:
     *;
 };

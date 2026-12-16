@@ -3,6 +3,7 @@
 
 #include "foundation/Runtime.hpp"
 #include "package/Metadata.hpp"
+#include "package/Package.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -30,14 +31,44 @@ std::string executable_name(std::string_view base) {
 
 stdfs::path Layout::updater() const { return root / executable_name(updater_basename); }
 stdfs::path Layout::launcher(std::string_view name) const { return root / fs::from_utf8(executable_name(name)); }
+stdfs::path Layout::cli_shim(std::string_view cli_name) const {
+    return bin_dir() / fs::from_utf8(executable_name(cli_name));
+}
+
+bool is_valid_cli_name(std::string_view name) noexcept {
+    if (name.empty() || name.size() > 64 || name == "." || name == "..") return false;
+    const auto is_alnum = [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+    };
+    if (!is_alnum(name.front())) return false;
+    for (const char c : name) {
+        if (!is_alnum(c) && c != '-' && c != '_' && c != '.') return false;
+    }
+    return true;
+}
 
 Result<stdfs::path> default_install_root(std::string_view app_id) {
     if (!package::is_valid_app_id(app_id)) return fail(Errc::invalid_argument, "invalid app id");
     DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
 #if defined(_WIN32)
     return data / "Programs" / fs::from_utf8(app_id);
+#elif defined(__APPLE__)
+    return data / "Distributor" / "Apps" / fs::from_utf8(app_id);
 #else
-    return data / fs::from_utf8(app_id);
+    return data / "distributor" / "apps" / fs::from_utf8(app_id);
+#endif
+}
+
+Result<UserPaths> user_paths_for(std::string_view app_id) {
+    if (!package::is_valid_app_id(app_id)) return fail(Errc::invalid_argument, "invalid app id");
+    DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
+    DIST_ASSIGN(const stdfs::path config, platform::user_config_dir());
+    DIST_ASSIGN(const stdfs::path cache, platform::user_cache_dir());
+    const stdfs::path id = fs::from_utf8(app_id);
+#if defined(_WIN32)
+    return UserPaths{config / id, config / id / "Config", data / id / "Cache"};
+#else
+    return UserPaths{data / id, config / id, cache / id};
 #endif
 }
 
@@ -64,6 +95,9 @@ std::string serialize_state(const InstallState& s) {
               {"arch", s.arch},
               {"launcher", s.launcher},
               {"entry", s.entry},
+              {"cli_name", s.cli_name},
+              {"cli_entry", s.cli_entry},
+              {"cli_link", s.cli_link},
               {"source_url", s.source_url},
               {"install_kind", s.install_kind},
               {"current", s.current},
@@ -74,7 +108,8 @@ std::string serialize_state(const InstallState& s) {
               {"root_version", s.root_version},
               {"installed_at", s.installed_at},
               {"updated_at", s.updated_at},
-              {"last_error", s.last_error}};
+              {"last_error", s.last_error},
+              {"auto_update", s.auto_update}};
     j["trial"] = s.trial ? json{{"version", s.trial->version},
                                 {"attempts", s.trial->attempts},
                                 {"max_attempts", s.trial->max_attempts}}
@@ -97,6 +132,9 @@ Result<InstallState> parse_state(std::string_view text) {
         s.arch = j.at("arch").get<std::string>();
         s.launcher = j.at("launcher").get<std::string>();
         s.entry = j.at("entry").get<std::string>();
+        s.cli_name = j.value("cli_name", std::string());
+        s.cli_entry = j.value("cli_entry", std::string());
+        s.cli_link = j.value("cli_link", std::string());
         s.source_url = j.value("source_url", std::string());
         s.install_kind = j.value("install_kind", std::string("distributor"));
         s.current = j.at("current").get<std::string>();
@@ -112,6 +150,7 @@ Result<InstallState> parse_state(std::string_view text) {
         s.installed_at = j.value("installed_at", std::int64_t{0});
         s.updated_at = j.value("updated_at", std::int64_t{0});
         s.last_error = j.value("last_error", std::string());
+        s.auto_update = j.value("auto_update", false);
         // Versions are used as directory names: validate them strictly.
         for (const std::string* v : {&s.current, &s.last_known_good}) {
             if (!v->empty() && !Version::parse(*v)) return fail(Errc::corrupt, "install state: invalid version " + *v);
@@ -121,6 +160,9 @@ Result<InstallState> parse_state(std::string_view text) {
         if (!package::is_valid_app_id(s.app_id) || s.current.empty()) return fail(Errc::corrupt, "install state: invalid identity");
         if (s.launcher.empty() || s.launcher.find_first_of("/\\") != std::string::npos) {
             return fail(Errc::corrupt, "install state: invalid launcher name");
+        }
+        if (!s.cli_name.empty() && !is_valid_cli_name(s.cli_name)) {
+            return fail(Errc::corrupt, "install state: invalid cli_name");
         }
         return s;
     } catch (const json::exception& e) {
@@ -165,6 +207,11 @@ Result<> activate_pending(InstallState& s, const Layout& layout) {
     // Only a version that completed its trial is a rollback target.
     if (!s.trial) s.last_known_good = s.current;
     s.current = next;
+    if (auto raw = fs::read_file(layout.manifest_file(next), 16u << 20); raw) {
+        if (auto m = package::parse_manifest(*raw); m && !m->arch.empty()) {
+            s.arch = m->arch;
+        }
+    }
     s.trial = Trial{next, 0, default_max_trial_attempts};
     s.pending.reset();
     s.updated_at = platform::unix_now();
@@ -216,6 +263,13 @@ Result<LaunchDecision> begin_launch(InstallState& s, const Layout& layout) {
             return fail(Errc::corrupt, "installed version directory is missing: " + s.current);
         }
     }
+    if (d.rolled_back) {
+        if (auto raw = fs::read_file(layout.manifest_file(s.current), 16u << 20); raw) {
+            if (auto m = package::parse_manifest(*raw); m && !m->arch.empty()) {
+                s.arch = m->arch;
+            }
+        }
+    }
     d.version = s.current;
     return d;
 }
@@ -240,6 +294,11 @@ Result<std::string> rollback_to_last_known_good(InstallState& s, const Layout& l
     const std::string from = s.current;
     if (std::ranges::find(s.blocked, from) == s.blocked.end()) s.blocked.push_back(from);
     s.current = target;
+    if (auto raw = fs::read_file(layout.manifest_file(target), 16u << 20); raw) {
+        if (auto m = package::parse_manifest(*raw); m && !m->arch.empty()) {
+            s.arch = m->arch;
+        }
+    }
     s.trial.reset();
     s.pending.reset();
     s.updated_at = platform::unix_now();

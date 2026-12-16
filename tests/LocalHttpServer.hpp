@@ -1,11 +1,23 @@
 // SPDX-License-Identifier: MIT
-// Tiny POSIX loopback HTTP/1.1 file server for tests (zero external runtime).
-// Supports GET, Range requests, fault injection (transient 503s, truncated
-// response on first attempt for resume testing), and request counting.
+// Tiny cross-platform (POSIX + Winsock2) loopback HTTP/1.1 file server for tests
+// (zero external runtime). Supports GET, Range requests, fault injection
+// (transient 503s, truncated response on first attempt for resume testing),
+// required header checks, and request counting.
 #pragma once
+
+#if defined(_WIN32)
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "foundation/Fs.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -14,21 +26,33 @@
 #include <mutex>
 #include <string>
 #include <thread>
-
-#if !defined(_WIN32)
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <vector>
 
 namespace distributor::test {
 
 class LocalHttpServer {
 public:
+#if defined(_WIN32)
+    using SocketFd = SOCKET;
+    static constexpr SocketFd kInvalidSocket = INVALID_SOCKET;
+#else
+    using SocketFd = int;
+    static constexpr SocketFd kInvalidSocket = -1;
+#endif
+
     explicit LocalHttpServer(std::filesystem::path root) : root_(std::move(root)) {
+#if defined(_WIN32)
+        struct WsaInit {
+            WsaInit() {
+                WSADATA data{};
+                ::WSAStartup(MAKEWORD(2, 2), &data);
+            }
+        };
+        static WsaInit wsa;
+#endif
         listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
         int opt = 1;
-        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        ::setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&opt), sizeof(opt));
         sockaddr_in addr{};
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -47,10 +71,10 @@ public:
 
     void stop() {
         if (!stopping_.exchange(true)) {
-            if (listen_fd_ >= 0) {
-                ::shutdown(listen_fd_, SHUT_RDWR);
-                ::close(listen_fd_);
-                listen_fd_ = -1;
+            if (listen_fd_ != kInvalidSocket) {
+                shutdown_socket(listen_fd_);
+                close_socket(listen_fd_);
+                listen_fd_ = kInvalidSocket;
             }
             if (thread_.joinable()) thread_.join();
         }
@@ -61,24 +85,55 @@ public:
     [[nodiscard]] int request_count() const noexcept { return requests_.load(); }
     [[nodiscard]] int range_request_count() const noexcept { return range_requests_.load(); }
 
-    // Fault injection knobs.
+    // Fault injection & auth verification knobs.
     void fail_next_with_503(int count) { fail_503_.store(count); }
     void truncate_first_package_at(std::uint64_t bytes) { truncate_pkg_at_.store(bytes); }
+    void require_header(std::string lower_substring) {
+        const std::scoped_lock lk(auth_mu_);
+        required_header_ = std::move(lower_substring);
+    }
 
 private:
-    static void send_all(int fd, std::string_view data) {
+    static void close_socket(SocketFd s) noexcept {
+#if defined(_WIN32)
+        ::closesocket(s);
+#else
+        ::close(s);
+#endif
+    }
+
+    static void shutdown_socket(SocketFd s) noexcept {
+#if defined(_WIN32)
+        ::shutdown(s, SD_BOTH);
+#else
+        ::shutdown(s, SHUT_RDWR);
+#endif
+    }
+
+    static void send_all(SocketFd fd, std::string_view data) {
         while (!data.empty()) {
+#if defined(_WIN32)
+            const int want = static_cast<int>(std::min<std::size_t>(data.size(), 1u << 20));
+            const int n = ::send(fd, data.data(), want, 0);
+#elif defined(MSG_NOSIGNAL)
             const ssize_t n = ::send(fd, data.data(), data.size(), MSG_NOSIGNAL);
+#else
+            const ssize_t n = ::send(fd, data.data(), data.size(), 0);
+#endif
             if (n <= 0) return;
             data.remove_prefix(static_cast<std::size_t>(n));
         }
     }
 
-    void handle(int client) {
+    void handle(SocketFd client) {
         std::string req;
         char buf[4096];
         while (req.find("\r\n\r\n") == std::string::npos && req.size() < 32768) {
+#if defined(_WIN32)
+            const int n = ::recv(client, buf, static_cast<int>(sizeof(buf)), 0);
+#else
             const ssize_t n = ::recv(client, buf, sizeof(buf), 0);
+#endif
             if (n <= 0) return;
             req.append(buf, static_cast<std::size_t>(n));
         }
@@ -123,6 +178,13 @@ private:
             }
             return s;
         }();
+        {
+            const std::scoped_lock lk(auth_mu_);
+            if (!required_header_.empty() && lower_req.find(required_header_) == std::string::npos) {
+                send_all(client, "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized");
+                return;
+            }
+        }
         if (const auto rpos = lower_req.find("\r\nrange: bytes="); rpos != std::string::npos) {
             const auto dash = lower_req.find('-', rpos + 15);
             if (dash != std::string::npos) {
@@ -171,26 +233,31 @@ private:
         while (!stopping_.load()) {
             sockaddr_in peer{};
             socklen_t len = sizeof(peer);
-            const int client = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &len);
-            if (client < 0) {
+            const SocketFd client = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &len);
+            if (client == kInvalidSocket) {
                 if (stopping_.load()) break;
                 continue;
             }
+#if defined(SO_NOSIGPIPE)
+            int nosig = 1;
+            ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
+#endif
             handle(client);
-            ::close(client);
+            close_socket(client);
         }
     }
 
     std::filesystem::path root_;
-    int listen_fd_ = -1;
+    SocketFd listen_fd_ = kInvalidSocket;
     std::uint16_t port_ = 0;
     std::atomic<bool> stopping_{false};
     std::atomic<int> requests_{0};
     std::atomic<int> range_requests_{0};
     std::atomic<int> fail_503_{0};
     std::atomic<std::uint64_t> truncate_pkg_at_{0};
+    std::mutex auth_mu_;
+    std::string required_header_;
     std::thread thread_;
 };
 
 }  // namespace distributor::test
-#endif

@@ -3,14 +3,12 @@
 //
 // Thread safety & isolate hygiene:
 //  - Check and download run on libdistributor's background worker threads
-//    (distributor_check_async / distributor_download_async) and report back
-//    via NativeCallable.listener so the Dart/Flutter UI isolate is never
-//    blocked.
-//  - Native strings copied from callbacks are read inside the Dart listener
-//    or copied via thread-local error queries; notice C guarantees the
-//    on_complete error_message string stays alive until on_complete returns,
-//    and NativeCallable.listener invokes Dart asynchronously, so we copy
-//    error status cleanly without dereferencing freed C stack buffers!
+//    (distributor_check_async_with_options / distributor_download_async) and
+//    report back via NativeCallable.listener so the Dart/Flutter UI isolate is
+//    never blocked.
+//  - Native logs are buffered inside libdistributor's thread-safe queue and
+//    drained safely via distributor_pop_log() on the Dart isolate, avoiding
+//    cross-thread dangling C string pointers.
 import 'dart:async';
 import 'dart:ffi' as ffi;
 import 'dart:io';
@@ -105,11 +103,49 @@ String _cStr(ffi.Pointer<ffi.Char> ptr) =>
 String? _cStrNullable(ffi.Pointer<ffi.Char> ptr) =>
     ptr == ffi.nullptr ? null : ptr.cast<Utf8>().toDartString();
 
+ffi.Pointer<c.distributor_http_header> _allocHeaders(
+  Arena arena,
+  Map<String, String> headers,
+) {
+  if (headers.isEmpty) return ffi.nullptr;
+  final arr = arena<c.distributor_http_header>(headers.length);
+  var i = 0;
+  for (final entry in headers.entries) {
+    arr[i].name = entry.key.toNativeUtf8(allocator: arena).cast();
+    arr[i].value = entry.value.toNativeUtf8(allocator: arena).cast();
+    ++i;
+  }
+  return arr;
+}
+
 final class DistributorClient {
-  DistributorClient._(this._ctx);
+  DistributorClient._(this._ctx, this._onLog);
 
   ffi.Pointer<c.distributor_context>? _ctx;
   ffi.Pointer<c.distributor_operation>? _activeOp;
+  final void Function(DistributorLogEntry entry)? _onLog;
+
+  static DistributorUserPaths getUserPathsForApp(String appId) {
+    _ensureAbi();
+    return using((arena) {
+      final raw = arena<c.distributor_user_paths>();
+      c.distributor_user_paths_init(raw);
+      final idPtr = appId.toNativeUtf8(allocator: arena).cast<ffi.Char>();
+      final st = c.distributor_get_user_paths_for_app(idPtr, raw);
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+      try {
+        return DistributorUserPaths(
+          dataDir: _cStr(raw.ref.data_dir),
+          configDir: _cStr(raw.ref.config_dir),
+          cacheDir: _cStr(raw.ref.cache_dir),
+        );
+      } finally {
+        c.distributor_user_paths_free(raw);
+      }
+    });
+  }
 
   static DistributorClient open([
     DistributorClientOptions options = const DistributorClientOptions(),
@@ -129,13 +165,42 @@ final class DistributorClient {
       }
       opts.ref.allow_insecure_http = options.allowInsecureHttp ? 1 : 0;
       opts.ref.log_level = options.logLevel.index;
+      if (options.appId != null) {
+        opts.ref.app_id = options.appId!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.currentVersion != null) {
+        opts.ref.current_version = options.currentVersion!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.trustedRootMetadata != null) {
+        opts.ref.trusted_root_metadata =
+            options.trustedRootMetadata!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.trustedPublicKeyB64 != null) {
+        opts.ref.trusted_public_key_b64 =
+            options.trustedPublicKeyB64!.toNativeUtf8(allocator: arena).cast();
+      }
+      opts.ref.require_os_signature = options.requireOsSignature ? 1 : 0;
+      if (options.platform != null) {
+        opts.ref.platform = options.platform!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.arch != null) {
+        opts.ref.arch = options.arch!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.authToken != null) {
+        opts.ref.auth_token = options.authToken!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (options.headers.isNotEmpty) {
+        opts.ref.headers = _allocHeaders(arena, options.headers);
+        opts.ref.header_count = options.headers.length;
+      }
+      opts.ref.auto_update = options.autoUpdate ? 1 : 0;
 
       final outCtx = arena<ffi.Pointer<c.distributor_context>>();
       final st = c.distributor_context_create(opts, outCtx);
       if (st != c.DISTRIBUTOR_OK) {
         throw _exceptionFor(st);
       }
-      return DistributorClient._(outCtx.value);
+      return DistributorClient._(outCtx.value, options.onLog);
     });
   }
 
@@ -145,6 +210,29 @@ final class DistributorClient {
       throw StateError('DistributorClient has already been disposed.');
     }
     return ctx;
+  }
+
+  /// Drains any buffered native log entries and forwards them to [onLog].
+  List<DistributorLogEntry> drainLogs() {
+    final ctx = _ctx;
+    if (ctx == null) return const [];
+    final entries = <DistributorLogEntry>[];
+    using((arena) {
+      final levelPtr = arena<ffi.Int32>();
+      final buf = arena<ffi.Char>(1024);
+      while (true) {
+        final len = c.distributor_pop_log(ctx, levelPtr, buf, 1024);
+        if (len == 0) break;
+        final lvlIdx = levelPtr.value.clamp(0, DistributorLogLevel.values.length - 1);
+        final entry = DistributorLogEntry(
+          DistributorLogLevel.values[lvlIdx],
+          buf.cast<Utf8>().toDartString(),
+        );
+        entries.add(entry);
+        _onLog?.call(entry);
+      }
+    });
+    return entries;
   }
 
   DistributorInstallInfo getInstallInfo() {
@@ -171,6 +259,10 @@ final class DistributorClient {
           lastError: _cStr(raw.ref.last_error),
           inTrial: raw.ref.in_trial != 0,
           selfUpdateSupported: raw.ref.self_update_supported != 0,
+          installKind: _cStr(raw.ref.install_kind),
+          autoUpdate: raw.ref.auto_update != 0,
+          cliName: _cStr(raw.ref.cli_name),
+          cliBinDir: _cStr(raw.ref.cli_bin_dir),
         );
       } finally {
         c.distributor_install_info_free(raw);
@@ -178,7 +270,50 @@ final class DistributorClient {
     });
   }
 
-  Future<DistributorUpdateInfo> checkForUpdates() async {
+  DistributorUserPaths getUserPaths() {
+    final ctx = _requireCtx();
+    return using((arena) {
+      final raw = arena<c.distributor_user_paths>();
+      c.distributor_user_paths_init(raw);
+      final st = c.distributor_get_user_paths(ctx, raw);
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+      try {
+        return DistributorUserPaths(
+          dataDir: _cStr(raw.ref.data_dir),
+          configDir: _cStr(raw.ref.config_dir),
+          cacheDir: _cStr(raw.ref.cache_dir),
+        );
+      } finally {
+        c.distributor_user_paths_free(raw);
+      }
+    });
+  }
+
+  bool getAutoUpdate() {
+    final ctx = _requireCtx();
+    return using((arena) {
+      final enabled = arena<ffi.Int32>();
+      final st = c.distributor_get_auto_update(ctx, enabled);
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+      return enabled.value != 0;
+    });
+  }
+
+  void setAutoUpdate(bool enabled) {
+    final ctx = _requireCtx();
+    final st = c.distributor_set_auto_update(ctx, enabled ? 1 : 0);
+    if (st != c.DISTRIBUTOR_OK) {
+      throw _exceptionFor(st);
+    }
+  }
+
+  Future<DistributorUpdateInfo> checkForUpdates([
+    DistributorCheckOptions? options,
+  ]) async {
     final ctx = _requireCtx();
     final completer = Completer<int>();
     final completeCb = ffi.NativeCallable<c.distributor_complete_fn_native>.listener(
@@ -193,8 +328,40 @@ final class DistributorClient {
     try {
       final created = using((arena) {
         final outOp = arena<ffi.Pointer<c.distributor_operation>>();
-        final st = c.distributor_check_async(
+        ffi.Pointer<c.distributor_check_options> coPtr = ffi.nullptr;
+        if (options != null) {
+          coPtr = arena<c.distributor_check_options>();
+          c.distributor_check_options_init(coPtr);
+          if (options.feedUrl != null) {
+            coPtr.ref.feed_url = options.feedUrl!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.currentVersion != null) {
+            coPtr.ref.current_version = options.currentVersion!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.channel != null) {
+            coPtr.ref.channel = options.channel!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.platform != null) {
+            coPtr.ref.platform = options.platform!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.arch != null) {
+            coPtr.ref.arch = options.arch!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.authToken != null) {
+            coPtr.ref.auth_token = options.authToken!.toNativeUtf8(allocator: arena).cast();
+          }
+          if (options.headers.isNotEmpty) {
+            coPtr.ref.headers = _allocHeaders(arena, options.headers);
+            coPtr.ref.header_count = options.headers.length;
+          }
+          coPtr.ref.auto_update = options.autoUpdate ? 1 : 0;
+          if (options.allowInsecureHttp != null) {
+            coPtr.ref.allow_insecure_http = options.allowInsecureHttp! ? 1 : 0;
+          }
+        }
+        final st = c.distributor_check_async_with_options(
           ctx,
+          coPtr,
           completeCb.nativeFunction,
           ffi.nullptr,
           outOp,
@@ -211,6 +378,7 @@ final class DistributorClient {
       c.distributor_operation_destroy(created);
       _activeOp = null;
       op = null;
+      drainLogs();
       if (status != c.DISTRIBUTOR_OK) {
         throw _exceptionFor(status, opErr);
       }
@@ -225,6 +393,100 @@ final class DistributorClient {
     }
   }
 
+  /// Evaluates typed release parameters fetched by the calling app from its own
+  /// custom backend API (zero Distributor JSON schema required).
+  DistributorUpdateInfo evaluateUpdate(DistributorRemoteRelease release) {
+    final ctx = _requireCtx();
+    return using((arena) {
+      final rel = arena<c.distributor_remote_release>();
+      c.distributor_remote_release_init(rel);
+      rel.ref.version = release.version.toNativeUtf8(allocator: arena).cast();
+      if (release.downloadUrl.isNotEmpty) {
+        rel.ref.download_url = release.downloadUrl.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.sha256.isNotEmpty) {
+        rel.ref.sha256 = release.sha256.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.signature.isNotEmpty) {
+        rel.ref.signature = release.signature.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.keyId.isNotEmpty) {
+        rel.ref.key_id = release.keyId.toNativeUtf8(allocator: arena).cast();
+      }
+      rel.ref.download_size = release.downloadSize;
+      if (release.notes.isNotEmpty) {
+        rel.ref.notes = release.notes.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.notesUrl.isNotEmpty) {
+        rel.ref.notes_url = release.notesUrl.toNativeUtf8(allocator: arena).cast();
+      }
+      rel.ref.mandatory = release.mandatory ? 1 : 0;
+      if (release.minAppVersion.isNotEmpty) {
+        rel.ref.min_app_version = release.minAppVersion.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.minOsVersion.isNotEmpty) {
+        rel.ref.min_os_version = release.minOsVersion.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.currentVersion != null) {
+        rel.ref.current_version = release.currentVersion!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.platform != null) {
+        rel.ref.platform = release.platform!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.arch != null) {
+        rel.ref.arch = release.arch!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.inAppInstallSupported != null) {
+        rel.ref.in_app_install_supported = release.inAppInstallSupported! ? 1 : 0;
+      }
+      if (release.authToken != null) {
+        rel.ref.auth_token = release.authToken!.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.headers.isNotEmpty) {
+        rel.ref.headers = _allocHeaders(arena, release.headers);
+        rel.ref.header_count = release.headers.length;
+      }
+      if (release.deltaUrl.isNotEmpty) {
+        rel.ref.delta_url = release.deltaUrl.toNativeUtf8(allocator: arena).cast();
+      }
+      if (release.deltaSha256.isNotEmpty) {
+        rel.ref.delta_sha256 = release.deltaSha256.toNativeUtf8(allocator: arena).cast();
+      }
+      rel.ref.delta_size = release.deltaSize;
+      if (release.deltaFromVersion.isNotEmpty) {
+        rel.ref.delta_from_version =
+            release.deltaFromVersion.toNativeUtf8(allocator: arena).cast();
+      }
+
+      final raw = arena<c.distributor_update_info>();
+      c.distributor_update_info_init(raw);
+      final st = c.distributor_evaluate_update(ctx, rel, raw);
+      drainLogs();
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+      try {
+        return _convertUpdateInfo(raw);
+      } finally {
+        c.distributor_update_info_free(raw);
+      }
+    });
+  }
+
+  DistributorUpdateInfo _convertUpdateInfo(ffi.Pointer<c.distributor_update_info> raw) =>
+      DistributorUpdateInfo(
+        available: raw.ref.available != 0,
+        mandatory: raw.ref.mandatory != 0,
+        version: _cStr(raw.ref.version),
+        notes: _cStr(raw.ref.notes),
+        notesUrl: _cStr(raw.ref.notes_url),
+        downloadSize: raw.ref.download_size,
+        downloadUrl: _cStr(raw.ref.download_url),
+        currentVersion: _cStr(raw.ref.current_version),
+        inAppInstallSupported: raw.ref.in_app_install_supported != 0,
+        usingDelta: raw.ref.using_delta != 0,
+      );
+
   DistributorUpdateInfo _readUpdateInfo(ffi.Pointer<c.distributor_context> ctx) {
     return using((arena) {
       final raw = arena<c.distributor_update_info>();
@@ -234,14 +496,7 @@ final class DistributorClient {
         throw _exceptionFor(st);
       }
       try {
-        return DistributorUpdateInfo(
-          available: raw.ref.available != 0,
-          mandatory: raw.ref.mandatory != 0,
-          version: _cStr(raw.ref.version),
-          notes: _cStr(raw.ref.notes),
-          notesUrl: _cStr(raw.ref.notes_url),
-          downloadSize: raw.ref.download_size,
-        );
+        return _convertUpdateInfo(raw);
       } finally {
         c.distributor_update_info_free(raw);
       }
@@ -266,6 +521,7 @@ final class DistributorClient {
       }
       progressCb?.close();
       completeCb?.close();
+      drainLogs();
     }
 
     controller = StreamController<DownloadProgress>(
@@ -357,6 +613,27 @@ final class DistributorClient {
         opts.ref.restart_arg_count = restartArgs.length;
       }
       final st = c.distributor_apply(ctx, opts);
+      drainLogs();
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+    });
+  }
+
+  /// Launches the detached native uninstaller which waits for this process to
+  /// exit and removes only the installation root (preserving user data).
+  void uninstall({
+    bool removeDesktopIntegration = true,
+    Duration exitTimeout = const Duration(seconds: 120),
+  }) {
+    final ctx = _requireCtx();
+    using((arena) {
+      final opts = arena<c.distributor_uninstall_options>();
+      c.distributor_uninstall_options_init(opts);
+      opts.ref.remove_desktop_integration = removeDesktopIntegration ? 1 : 0;
+      opts.ref.exit_timeout_seconds = exitTimeout.inSeconds.clamp(1, 3600);
+      final st = c.distributor_uninstall(ctx, opts);
+      drainLogs();
       if (st != c.DISTRIBUTOR_OK) {
         throw _exceptionFor(st);
       }
@@ -368,6 +645,7 @@ final class DistributorClient {
     return using((arena) {
       final changed = arena<ffi.Int32>();
       final st = c.distributor_mark_healthy(ctx, changed);
+      drainLogs();
       if (st != c.DISTRIBUTOR_OK) {
         throw _exceptionFor(st);
       }
@@ -378,6 +656,7 @@ final class DistributorClient {
   void rollback() {
     final ctx = _requireCtx();
     final st = c.distributor_rollback(ctx);
+    drainLogs();
     if (st != c.DISTRIBUTOR_OK) {
       throw _exceptionFor(st);
     }
@@ -388,6 +667,7 @@ final class DistributorClient {
     if (op != null) {
       c.distributor_operation_cancel(op);
     }
+    drainLogs();
     final ctx = _ctx;
     _ctx = null;
     if (ctx != null) {

@@ -86,16 +86,19 @@ std::optional<std::uint64_t> pe_certificate_table_offset(std::span<const std::by
     if (head.size() < 0x40 || std::to_integer<char>(head[0]) != 'M' || std::to_integer<char>(head[1]) != 'Z') {
         return std::nullopt;
     }
-    const std::uint32_t pe = get_u32(head.data() + 0x3c);
-    if (pe + 24 + 2 > head.size() || std::memcmp(head.data() + pe, "PE\0\0", 4) != 0) return std::nullopt;
+    const std::size_t pe = static_cast<std::size_t>(get_u32(head.data() + 0x3c));
+    if (pe > head.size() || head.size() - pe < 26 || std::memcmp(head.data() + pe, "PE\0\0", 4) != 0) {
+        return std::nullopt;
+    }
     const std::size_t opt = pe + 24;
     const std::uint16_t magic = get_u16(head.data() + opt);
-    std::size_t dir_base = 0;
-    if (magic == 0x10b) dir_base = opt + 96;        // PE32
-    else if (magic == 0x20b) dir_base = opt + 112;  // PE32+
+    std::size_t dir_offset = 0;
+    if (magic == 0x10b) dir_offset = 96;        // PE32
+    else if (magic == 0x20b) dir_offset = 112;  // PE32+
     else return std::nullopt;
-    const std::size_t security = dir_base + 4 * 8;  // IMAGE_DIRECTORY_ENTRY_SECURITY
-    if (security + 8 > head.size()) return std::nullopt;
+    const std::size_t security_rel = dir_offset + 4 * 8;  // IMAGE_DIRECTORY_ENTRY_SECURITY
+    if (head.size() - opt < security_rel + 8) return std::nullopt;
+    const std::size_t security = opt + security_rel;
     const std::uint32_t offset = get_u32(head.data() + security);  // file offset, not RVA
     const std::uint32_t size = get_u32(head.data() + security + 4);
     if (offset == 0 || size == 0 || static_cast<std::uint64_t>(offset) + size > file_size) return std::nullopt;

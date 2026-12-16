@@ -31,6 +31,7 @@ namespace distributor::core {
 namespace stdfs = std::filesystem;
 
 inline constexpr std::string_view updater_basename = "distributor-updater";
+inline constexpr std::string_view cli_shim_basename = "distributor-cli-shim";
 inline constexpr int state_format_version = 1;
 inline constexpr int default_max_trial_attempts = 3;
 
@@ -46,16 +47,34 @@ struct Layout {
     [[nodiscard]] stdfs::path trust_dir() const { return root / "trust"; }
     [[nodiscard]] stdfs::path root_metadata() const { return trust_dir() / "root.json"; }
     [[nodiscard]] stdfs::path cache_dir() const { return root / "cache"; }
+    [[nodiscard]] stdfs::path bin_dir() const { return root / "bin"; }
     [[nodiscard]] stdfs::path manifest_file(std::string_view version) const;
     [[nodiscard]] stdfs::path updater() const;
     [[nodiscard]] stdfs::path launcher(std::string_view launcher_name) const;
+    [[nodiscard]] stdfs::path cli_shim(std::string_view cli_name) const;
 };
 
 [[nodiscard]] std::string executable_name(std::string_view base);
+// Validates an optional CLI command name ([a-zA-Z0-9][a-zA-Z0-9._-]{0,63}).
+[[nodiscard]] bool is_valid_cli_name(std::string_view name) noexcept;
 
-// Default per-user installation root for an application id:
-// Linux $XDG_DATA_HOME/<id>, Windows %LOCALAPPDATA%\Programs\<id>.
+// Default per-user installation root for an application id, strictly separated
+// from user application data directories so updates/uninstalls never touch user
+// databases, projects, or caches:
+//   Linux:   $XDG_DATA_HOME/distributor/apps/<id>
+//   macOS:   ~/Library/Application Support/Distributor/Apps/<id>
+//   Windows: %LOCALAPPDATA%\Programs\<id>
 [[nodiscard]] Result<stdfs::path> default_install_root(std::string_view app_id);
+
+// Per-user application data, configuration and cache directories.
+// Guaranteed disjoint from default_install_root(app_id) on every OS so updates
+// never overwrite user data and uninstall preserves it by default.
+struct UserPaths {
+    stdfs::path data_dir;
+    stdfs::path config_dir;
+    stdfs::path cache_dir;
+};
+[[nodiscard]] Result<UserPaths> user_paths_for(std::string_view app_id);
 
 // Finds the installation that contains `path` (an executable inside
 // versions/<v>/ or the launcher at the root).
@@ -89,6 +108,12 @@ struct InstallState {
     std::int64_t installed_at = 0;
     std::int64_t updated_at = 0;
     std::string last_error;
+    // Policy flag for callers: automatic background updates are OFF by default.
+    bool auto_update = false;
+    // Optional companion CLI configuration (all empty when no CLI is installed).
+    std::string cli_name;
+    std::string cli_entry;
+    std::string cli_link;
 };
 
 [[nodiscard]] Result<InstallState> load_state(const Layout& layout);

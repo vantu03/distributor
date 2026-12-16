@@ -67,12 +67,83 @@ Result<> unregister_application(std::string_view app_id) {
     return {};
 }
 
+#elif defined(__APPLE__)
+
+Result<> register_application(const DesktopEntry& e) {
+    DIST_ASSIGN(const stdfs::path home, platform::home_dir());
+    const stdfs::path apps_dir = home / "Applications";
+    DIST_TRY(fs::create_directories(apps_dir));
+    const stdfs::path link_path = apps_dir / fs::from_utf8(e.app_id);
+    std::error_code ec;
+    stdfs::remove(link_path, ec);
+    stdfs::create_symlink(e.launcher, link_path, ec);
+    if (ec) return fail_system(ec, "create ~/Applications symlink");
+    return {};
+}
+
+Result<> unregister_application(std::string_view app_id) {
+    DIST_ASSIGN(const stdfs::path home, platform::home_dir());
+    std::error_code ec;
+    stdfs::remove(home / "Applications" / fs::from_utf8(app_id), ec);
+    if (ec && ec != std::errc::no_such_file_or_directory) return fail_system(ec, "remove ~/Applications symlink");
+    return {};
+}
+
 #elif !defined(_WIN32)
 
 Result<> register_application(const DesktopEntry&) {
     return fail(Errc::unsupported, "desktop integration is not implemented for this platform yet");
 }
 Result<> unregister_application(std::string_view) { return {}; }
+
+#endif
+
+#if !defined(_WIN32)
+
+Result<stdfs::path> register_cli_link(std::string_view cli_name, const stdfs::path& cli_shim,
+                                      const std::optional<stdfs::path>& link_dir) {
+    if (!is_valid_cli_name(cli_name)) {
+        return fail(Errc::invalid_argument, "invalid CLI command name: " + std::string(cli_name));
+    }
+    stdfs::path dir;
+    if (link_dir) {
+        dir = *link_dir;
+    } else {
+        DIST_ASSIGN(const stdfs::path home, platform::home_dir());
+        dir = home / ".local" / "bin";
+    }
+    DIST_TRY(fs::create_directories(dir));
+    const stdfs::path link_path = dir / fs::from_utf8(cli_name);
+    std::error_code ec;
+    const auto st = stdfs::symlink_status(link_path, ec);
+    if (!ec && stdfs::exists(st)) {
+        if (!stdfs::is_symlink(st)) {
+            return fail(Errc::already_exists,
+                        "refusing to overwrite non-symlink file at " + fs::to_utf8(link_path));
+        }
+        stdfs::remove(link_path, ec);
+        if (ec) return fail_system(ec, "replace CLI symlink " + fs::to_utf8(link_path));
+    }
+    stdfs::create_symlink(cli_shim, link_path, ec);
+    if (ec) return fail_system(ec, "create CLI symlink " + fs::to_utf8(link_path));
+    return link_path;
+}
+
+Result<> unregister_cli_link(const stdfs::path& link_path, const stdfs::path& expected_target) {
+    if (link_path.empty()) return {};
+    std::error_code ec;
+    const auto st = stdfs::symlink_status(link_path, ec);
+    if (ec || !stdfs::is_symlink(st)) return {};
+    const stdfs::path target = stdfs::read_symlink(link_path, ec);
+    if (ec) return {};
+    if (target == expected_target) {
+        stdfs::remove(link_path, ec);
+        if (ec && ec != std::errc::no_such_file_or_directory) {
+            return fail_system(ec, "remove CLI symlink " + fs::to_utf8(link_path));
+        }
+    }
+    return {};
+}
 
 #endif
 
