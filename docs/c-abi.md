@@ -24,10 +24,13 @@ and exported strictly through
   (`distributor_remote_release`).
 - **Headless & check-only friendly:** Auto-update is OFF (`0`) by default
   (`distributor_get_auto_update` / `distributor_set_auto_update`). On
-  unsupported or externally-managed platforms (`ios`, `android`, `web`, `deb`,
-  `rpm`, stores), checks still report `available` (`has_update`), `version`, and
-  `download_url` with `in_app_install_supported = 0` — Distributor never renders
-  UI or launches URLs.
+  externally-managed or non-installer platforms (`ios`, `android`, `web`,
+  stores, read-only DMG / `AppTranslocation` mounts, or unmanaged dev builds),
+  checks still report `available` (`has_update`), `version`, and `download_url`
+  with `in_app_install_supported = 0` — Distributor never renders UI or launches
+  URLs. Desktop installs built with Distributor (including macOS `.app` bundles
+  and Linux `-setup`, portable `.tar.zst`, and `/opt` `.deb`/`.rpm` packages
+  with embedded `distributor-updater`) automatically enable in-app updates.
 - **Isolated user data & uninstaller:** `distributor_get_user_paths()` and
   `distributor_get_user_paths_for_app()` return `data_dir`, `config_dir`, and
   `cache_dir` strictly outside `install_root`; `distributor_uninstall()` removes

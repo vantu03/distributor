@@ -22,4 +22,5 @@
 | Command injection via paths/args | All processes spawned via `argv` vectors (`posix_spawn` / `CreateProcessW`), never via a shell. | `FoundationTests` |
 | Concurrent updater corruption | Exclusive advisory `FileLock` (`install.lock` & `update.lock`) + atomic `install.json` replacement. | `StateTests`, `EndToEndTests` |
 | Broken update bricks application | Versioned directories + launcher trial supervision + automatic rollback & blocklist. | `StateTests`, `EndToEndTests` |
-| Mutating dpkg/rpm/Store-managed files | `install_kind != "distributor"` disables self-update cleanly. | `DeltaAndPackagersTests`, `Update.cpp` |
+| Mutating unmanaged / read-only / Store-managed installs | Self-update only activates for Distributor-managed roots or bundles with an embedded `distributor-updater` and pinned trust root/key; read-only mounts (`/Volumes/`), Gatekeeper `AppTranslocation`, unmanaged installs, and mobile/web/store builds cleanly fall back to `check_only`. | `DeltaAndPackagersTests`, `EndToEndTests`, `Update.cpp` |
+| Running updated GUI app as root after Linux `/opt` elevation | `pkexec` is invoked strictly for `apply-privileged` (atomic directory swap + package state sync); `distributor-updater` drops back to the original non-root caller before relaunching the application. | `EndToEndTests`, `tools/updater/main.cpp` |

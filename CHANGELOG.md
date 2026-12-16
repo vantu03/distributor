@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.0.4
+
+- **Direct in-app self-update for macOS `.app` bundles & all Linux install formats:**
+  - macOS `.app` bundles installed from `.dmg`, `.pkg`, or `.zip` (in `/Applications`, `~/Applications`, or writable paths) auto-detect as self-updatable, patch directly via signed `.distdelta` (with `.distpkg` fallback), stage in `~/Library/Application Support/Distributor/Bundles/<app_id>`, swap atomically via `renamex_np(RENAME_SWAP)` with 1-step rollback backup and macOS admin authorization fallback, clear quarantine, and relaunch via `open`. Read-only `/Volumes/` and Gatekeeper `AppTranslocation` mounts safely fall back to `check_only`.
+  - Linux portable `.tar.zst` directories and Distributor-built `.deb`/`.rpm` `/opt/<app_id>` installs auto-detect embedded `distributor-updater`, apply signed `.distdelta`/`.distpkg` atomically with rollback (invoking `pkexec` strictly for privileged swap while always relaunching as the normal user), and keep package metadata in sync.
+  - `distributor package` automatically embeds `distributor-updater` and `distributor-root.json` into macOS `.app/Contents/Helpers/` (preserving signatures & entitlements) and Linux packages.
+- **Native installer, updater & uninstaller UX:**
+  - Added pure C++26 macOS `.DS_Store` generator (`DsStore.cpp`) producing a compact `540×320` toolbar/sidebar-free HFS+ DMG Finder window (`<App>.app` on left → `Applications` on right) with `kHasCustomIcon` applied via `setxattr` on the mounted volume root.
+  - Added native Windows `TaskDialogIndirect` and Linux `zenity`/`kdialog` progress, already-installed (Repair / Open Folder / Cancel), uninstall confirmation, and error dialogs, plus Windows Desktop shortcut creation and clean self-uninstall recovery.
+- **Published public `v1.0.4` SDKs:** All 6 desktop SDK archives (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`) on GitHub Releases and `distributor_flutter 1.0.4` on pub.dev.
+
+## 1.0.3
+
+- Default release filenames use sanitized `app.name` (with `package.artifact_name` / `--artifact-name` override) instead of reverse-DNS `app.id`.
+- macOS `.dmg` drag-and-drop `Applications` symlink + `.VolumeIcon.icns`, non-relocatable `productbuild` `.pkg`, `ditto` `.zip`, App Store Connect `.p8` notarization auth, and `spctl --assess`.
+- Windows `*-setup.exe` and `launcher.exe` GUI subsystem, `asInvoker` / Win10-11 / PerMonitorV2 manifest, DLL sideload hardening, and automatic `VERSIONINFO` + `.ico` / entry `.exe` icon patching.
+- Linux `.deb`/`.rpm` freedesktop `hicolor` icon installation.
+
+## 1.0.2
+
+- Incremental binary delta (`.distdelta`) support for app-owned custom backend APIs (`delta_url`, `delta_sha256`, `delta_size`, `delta_from_version`, `using_delta`) with automatic full `.distpkg` fallback.
+- Cross-compilation support and prebuilt Native Assets SDK hooks covering all 6 desktop targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`).
+
+## 1.0.1
+
+- Added optional CLI bundling & PATH shim (`distributor-cli-shim`, `--cli-entry`, `--cli-name`) and surfaced `cli_name`/`cli_bin_dir` via C ABI and Flutter SDK.
+
+## 1.0.0
+
+- First multi-platform release (`libdistributor` ABI v1, 41 exported symbols) natively verified on Linux x64, Windows x64, and macOS ARM64.
+- Added typed app-owned API evaluation (`distributor_evaluate_update`, `distributor_check_with_options`), explicit `auto_update = false` default, check-only support for mobile/web/non-installer platforms, isolated `distributor_get_user_paths()`, and published `distributor_flutter` on pub.dev.
+
 ## 0.1.0 (Initial Independent Greenfield Release)
 
 ### Native Core (C++26) & Security
@@ -18,8 +50,7 @@
   file locks, supervised trial launches, automatic rollback + version
   blocklisting, repair, and uninstall.
 - Implemented loopback/HTTPS transport (`libcurl` + `Mbed TLS` on Linux with
-  CA bundle discovery, retries, and HTTP Range resume; WinHTTP source written
-  for Windows).
+  CA bundle discovery, retries, and HTTP Range resume; WinHTTP on Windows).
 
 ### Native Executables & Linux Packagers
 - Built standalone `distributor` CLI, `distributor-launcher`, and
@@ -30,13 +61,10 @@
   AppImage Type-2 assembly.
 
 ### Public C ABI, Native SDK, Dart FFI & Flutter
-- Built single public shared library `libdistributor` (ABI v1, 27 exported
-  symbols audited by `nm`/`readelf`, zero leaked C++/third-party symbols) and
-  header-only C++17+ SDK wrapper (`distributor.hpp`).
+- Built single public shared library `libdistributor` (ABI v1) and header-only
+  C++17+ SDK wrapper (`distributor.hpp`).
 - Added CMake `find_package(Distributor CONFIG REQUIRED)` export,
   `sdk-manifest.json`, and CPack SDK archives, verified by an external C11 +
   C++17 consumer test.
-- Added pure Dart package `bindings/dart` (`package:distributor`) with
-  `@ffi.Native`, `NativeCallable.listener`, and Dart Native Assets build hook.
-- Added thin headless Flutter package `integrations/flutter`
-  (`package:distributor_flutter_sdk`) with unified desktop/store/web providers.
+- Added pure Dart package `bindings/dart` (`package:distributor`) and headless
+  Flutter package `integrations/flutter` (`package:distributor_flutter`).

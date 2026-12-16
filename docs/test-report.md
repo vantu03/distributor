@@ -1,40 +1,31 @@
-# Verification & Test Report
+# Verification & Test Report (`v1.0.4`)
 
-**Host Environment:** Linux x86_64, GCC 15.2.0 (`-std=c++26`), CMake 4.2.3, Ninja,
-vcpkg baseline `0e54c56a29db185d784a3afeb864b8ca822c1866`, Dart 3.14.0, Flutter
-3.50.1.
+Distributor distinguishes strictly between **natively tested on hardware** and
+**cross-compiled / emulated** verification.
 
-## 1. Native C++26 / CTest Suite (Release & Debug — Native Test Passed)
+## 1. Native C++26 / CTest Matrix (`v1.0.4`)
 
-| # | Test Suite | Labels | Release Time | Result | Coverage |
-| --- | --- | --- | --- | --- | --- |
-| 1 | `distributor.foundation` | unit | 0.01 s | **PASS** | SemVer 2.0, atomic Fs, size limits, FileLock, SHA-256/Ed25519, RFC 3339, URL/scheme policy, file:// resume, no-shell Process |
-| 2 | `distributor.fuzz_parsers` | security, fuzz | 0.02 s | **PASS** | 2000+ deterministic mutations across DSSE, root, release, manifest, delta, state, SemVer, tar, PE |
-| 3 | `distributor.package` | unit, security | 0.12 s | **PASS** | Pax/ustar Unicode/long paths, reproducibility, hostile packages (traversal, symlinks, hard links, bombs, setuid, untrusted key, arch/OS mismatch, truncation), SFX bundle, PE cert table |
-| 4 | `distributor.metadata` | unit, security | 0.01 s | **PASS** | Self-signed root, root rotation (`N -> N+1` dual-threshold), role separation, replay/rollback, expiry/freeze, tampering |
-| 5 | `distributor.state` | unit, reliability | 0.11 s | **PASS** | Atomic state machine, activation, trial attempt counting, automatic rollback, blocklist, missing dir recovery, GC, exclusive locks |
-| 6 | `distributor.c_api` | abi, integration | 1.06 s | **PASS** | Async check/download, progress & completion callbacks, header-only C++ SDK wrapper, loopback HTTP 503 retry + Range resume |
-| 7 | `distributor.c_api_client` | abi | 0.00 s | **PASS** | Pure ISO C11 consumer, ABI version, error truncation, zero `struct_size` rejection, NULL safety |
-| 8 | `distributor.delta_packagers` | unit, packagers, delta | 0.17 s | **PASS** | Signed `.distdelta` (copy/rename/patch/full, tampering, automatic full fallback in `UpdateClient`), native `.deb` validated by `/usr/bin/dpkg-deb`, native `.rpm` v4 verifier, native SquashFS 4.0 & AppImage validated by `/usr/bin/unsquashfs` |
-| 9 | `distributor.e2e` | e2e, reliability | 1.87 s | **PASS** | Full lifecycle: CLI `keygen`/`package`/`verify`/`release`/`publish` -> SFX `setup` -> launcher v1.0.0 -> user data -> loopback HTTP (503 + mid-stream truncation) -> in-app update to v1.1.0 + restart + health mark + data intact -> broken v1.2.0 automatic rollback + blocklist -> root key rotation v2 + update to v1.3.0 -> corruption `repair` -> `uninstall` preserving user data |
-| 10 | `distributor.abi_symbols` | abi | 0.03 s | **PASS** | Exact 27 `distributor_*@@DISTRIBUTOR_C_ABI_1` symbols via `nm -D`; zero non-system `NEEDED` libs or leaked host `RPATH` via `readelf -d` |
-| 11 | `distributor.installed_sdk` | sdk, integration | 1.18 s | **PASS** | `cmake --install` to clean prefix + external C11 & C++17 consumer built & executed via `find_package(Distributor CONFIG REQUIRED)` without vcpkg |
+| Target | Toolchain | CTest Result | Scope Verified |
+| --- | --- | --- | --- |
+| **Linux x64** (native) | GCC 15.2.0 (`-std=c++26`), CMake, Ninja, vcpkg static | **13/13 PASS** (0 warnings) | Foundation, 2,000+ mutation fuzz parsers, hostile packages, metadata/root rotation, state/rollback, C ABI + C11 client, `.distdelta` + native `.deb` (`dpkg-deb`) / `.rpm` / SquashFS (`unsquashfs`) / AppImage, CLI shim, full lifecycle E2E + in-place `.deb`/portable delta swap, 41/41 `nm`/`readelf` ABI audit, external `find_package(Distributor)` SDK consumer |
+| **Windows x64** (native Windows 11) | MSVC 19.52 (`/std:c++latest`, `/MT`), vcpkg static | **13/13 PASS** (0 warnings) | All core, fuzz, security, WinHTTP 503 retry + Range resume, PE cert-table + icon/VERSIONINFO resource patching, `setup.exe` + Start Menu/Desktop/ARP + self-uninstall E2E, `dumpbin` 41/41 ABI/CRT audit, external C11/C++17 SDK consumer |
+| **macOS ARM64** (native Apple Silicon) | Apple Clang 21 (`-std=c++26`, macOS 13.3+), vcpkg static | **12/12 PASS** (0 warnings) | All core, fuzz, security, `curl[mbedtls]` HTTPS + Range resume, `.DS_Store` compact `540×320` HFS+ DMG (`hdiutil verify`), `productbuild` `.pkg`, `lipo` Universal Binary, `.app` bundle in-place delta + `renamex_np(RENAME_SWAP)` + rollback + `AppTranslocation` guard, `codesign --verify`, `nm`/`otool`/`vtool` 41/41 ABI audit, external SDK consumer |
+| **Linux ARM64** (cross + QEMU on Linux x64) | `aarch64-linux-gnu-g++` 15.2, vcpkg `arm64-linux-distributor` | **Cross + ABI PASS** (`2/2` cross + QEMU E2E) | `readelf`/`nm` AArch64 41/41 ABI audit (only `libc`/`libm`/`ld-linux-aarch64`), external SDK test, and `qemu-aarch64` E2E run |
+| **Windows ARM64** (cross on Windows x64) | MSVC `Hostx64\arm64\cl.exe`, vcpkg `arm64-windows-distributor` | **2/2 Cross PASS** | `distributor.abi_symbols` (41/41 exports), `distributor.installed_sdk`, and `dumpbin /headers` `AA64 (ARM64)` verification on all 5 binaries |
+| **macOS x64** (cross slice on Apple Silicon) | Apple Clang 21 `x86_64`, vcpkg `x64-osx-distributor` | **Mach-O slice + Universal PASS** | `x86_64` Mach-O library & CLI binaries verified and merged into Universal Binaries via `/usr/bin/lipo` |
 
-**Total Native CTest:** **11/11 passed** (4.58 s in Release, 0 compiler warnings).
+## 2. Live End-to-End Release Upgrades Verified (`v1.0.4`)
 
-## 2. Dart FFI & Flutter Suites (Native Test Passed on Linux x64)
+- **macOS ARM64 live GitHub `.app` delta upgrade:** Installed a real Flutter desktop app (`MiniCut 1.0.1`) from `.dmg`, executed live in-app update against GitHub Releases (`1.0.1 -> 1.0.2`, `54 KB` signed `.distdelta`), verified `renamex_np` atomic swap, `Info.plist` `1.0.2`, `codesign --verify --deep --strict`, and 1-step `1.0.1` rollback backup.
+- **Linux x64 live GitHub delta upgrade:** Installed `MiniCut 1.0.1` portable directory, executed live in-app update against GitHub Releases (`1.0.1 -> 1.0.2`, `16 KB` signed `.distdelta`), verified atomic swap and version bump.
 
-- `bindings/dart`: `dart analyze` (0 issues), `dart test` (**3/3 passed** — live
-  Native Assets loading `libdistributor.so.0.1.0`, ABI & capability checks,
-  structured exceptions, async check + real-time delta download progress stream
-  + staging over loopback HTTP).
-- `integrations/flutter`: `flutter analyze` (0 issues), `flutter test` (**2/2
-  passed** — `UnifiedDistributor`, `StoreManagedProvider`, `GooglePlayProvider`).
+## 3. Dart FFI & Flutter SDK Verification (`distributor_flutter 1.0.4`)
 
-## 3. Not Yet Natively Tested
+- `integrations/flutter`: `flutter analyze` (**0 issues**), `flutter test` (**10/10 PASS** — downloads `v1.0.4` prebuilt Native Assets SDK from GitHub Releases, verifies archive + library SHA-256 against `DISTRIBUTOR_SDK.json`, asserts `libraryVersion == "1.0.4"`, `abiVersion == 1`, typed custom API evaluation, delta fields, and iOS/Android/Web check-only behavior), `dart pub publish --dry-run` (**0 warnings**).
+- Downstream Flutter app (`MiniCut` pulling `distributor_flutter: ^1.0.4` from pub.dev): `flutter analyze` (**0 issues**), `flutter test test/features/updater/` (**27/27 PASS**).
 
-- **Windows x64 / ARM64** (`HttpWin.cpp`, `IntegrationWin.cpp`, Authenticode
-  signed `Setup.exe`): source-reviewed only; requires a native Windows MSVC host.
-- **macOS ARM64 / x64** (`PlatformApple.cpp`, `.app` swap, DMG/PKG/notarization):
-  source-reviewed only; requires a native macOS Xcode host.
-- **Linux ARM64**: triplet/preset configured; requires an ARM64 host/runner.
+## 4. Not Yet Natively Runtime-Tested on Physical Hardware
+
+- **Linux ARM64** physical hardware runtime (cross-compiled + `qemu-aarch64` E2E verified).
+- **Windows ARM64** physical hardware runtime (cross-compiled + `AA64` PE/ABI & SDK verified).
+- **macOS x64 (Intel)** physical hardware runtime (`x86_64` Mach-O slice & Universal Binary verified on Apple Silicon).
