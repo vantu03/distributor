@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.0.5
+
+- **macOS App Sandbox detection & clean check-only fallback:**
+  - `UpdateClient::open()`, `info()`, `evaluate_remote_release()`, and `apply()` now detect macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID` and `/Library/Containers/` container paths) and automatically report `self_update_supported = false` / `in_app_install_supported = false` (`check_only`) instead of attempting `posix_spawn()` on container-copied helpers (which macOS denies with `QTN_FLAG_SANDBOX` / `Operation not permitted`).
+  - For non-sandboxed macOS `.app` direct-download bundles, `UpdateClient::apply()` clears any inherited `com.apple.quarantine` extended attribute on the copied `cache/distributor-updater` helper prior to `posix_spawn()`.
+- **Published public `v1.0.5` SDKs:** All 6 desktop SDK archives (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`) on GitHub Releases and `distributor_flutter 1.0.5` on pub.dev.
+
 ## 1.0.4
 
 - **Direct in-app self-update for macOS `.app` bundles & all Linux install formats:**

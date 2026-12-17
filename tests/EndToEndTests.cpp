@@ -471,6 +471,24 @@ TEST_CASE("In-place macOS .app bundle and Linux directory self-update via delta 
         CHECK_FALSE(ti->self_update_supported);
         CHECK(ti->install_kind == "check_only");
     }
+
+    // Safety check: macOS App Sandbox must NEVER allow in-app self-update
+    // (kernel denies process-exec* on container-copied helpers with QTN_FLAG_SANDBOX
+    // and blocks replacing /Applications/<App>.app outside the container).
+    {
+        EnvGuard env_exe("DISTRIBUTOR_EXECUTABLE_PATH", fs::to_utf8(live_exe));
+        EnvGuard env_sandbox("APP_SANDBOX_CONTAINER_ID", "com.example.inplace");
+        core::ClientOptions co;
+        co.app_id = "com.example.inplace";
+        co.current_version = "1.0.0";
+        co.trusted_public_key_b64 = pub_b64;
+        auto sc = core::UpdateClient::open(co);
+        REQUIRE(sc);
+        auto si = (*sc)->info();
+        REQUIRE(si);
+        CHECK_FALSE(si->self_update_supported);
+        CHECK(si->install_kind == "check_only");
+    }
 #elif defined(__linux__)
     os_name = "linux";
     entry_rel = "demo";
@@ -563,6 +581,27 @@ TEST_CASE("In-place macOS .app bundle and Linux directory self-update via delta 
         auto st_after_dl = core::load_state(core::Layout{state_root});
         REQUIRE(st_after_dl);
         CHECK(st_after_dl->pending == std::optional<std::string>("1.1.0"));
+
+#if defined(__APPLE__)
+        // Even with a pre-existing bundle state directory, an App-Sandboxed
+        // process must report self_update_supported == false,
+        // in_app_install_supported == false, and refuse apply() cleanly.
+        {
+            EnvGuard env_sandbox("APP_SANDBOX_CONTAINER_ID", "com.example.inplace");
+            auto sb_client = core::UpdateClient::open(co);
+            REQUIRE(sb_client);
+            auto sb_info = (*sb_client)->info();
+            REQUIRE(sb_info);
+            CHECK_FALSE(sb_info->self_update_supported);
+            auto sb_upd = (*sb_client)->evaluate_remote_release(rri);
+            REQUIRE(sb_upd);
+            REQUIRE(sb_upd->available);
+            CHECK_FALSE(sb_upd->in_app_install_supported);
+            auto sb_apply = (*sb_client)->apply({});
+            REQUIRE_FALSE(sb_apply);
+            CHECK(sb_apply.error().code == Errc::unsupported);
+        }
+#endif
 
         // Run distributor-updater apply --target (copied to cache just like UpdateClient::apply does).
         const stdfs::path cached_updater = core::Layout{state_root}.cache_dir() / "distributor-updater";

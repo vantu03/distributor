@@ -14,6 +14,9 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/xattr.h>
+#endif
 
 namespace distributor::core {
 
@@ -32,8 +35,26 @@ bool is_direct_manifest_url(std::string_view url) {
     return clean.ends_with(".json");
 }
 
+#if defined(__APPLE__)
+bool is_macos_app_sandboxed() noexcept {
+    // macOS launchd/Seatbelt sets APP_SANDBOX_CONTAINER_ID for every App-Sandboxed
+    // process. Sandboxed apps cannot execute copied helper binaries from their
+    // container (kernel denies process-exec* with QTN_FLAG_SANDBOX 0x0086) nor
+    // atomically replace /Applications/<App>.app outside the container.
+    if (auto cid = platform::env("APP_SANDBOX_CONTAINER_ID"); cid && !cid->empty()) {
+        return true;
+    }
+    if (auto home = platform::env("HOME"); home && home->find("/Library/Containers/") != std::string::npos) {
+        return true;
+    }
+    return false;
+}
+#endif
+
 bool platform_supports_self_update() noexcept {
-#if defined(__linux__) || defined(_WIN32) || defined(__APPLE__)
+#if defined(__APPLE__)
+    return net::https_supported() && !is_macos_app_sandboxed();
+#elif defined(__linux__) || defined(_WIN32)
     return net::https_supported();
 #else
     return false;
@@ -966,7 +987,7 @@ Result<> UpdateClient::apply(const ApplyOptions& options) {
         return fail(Errc::unsupported, "in-app update apply is not supported in check-only mode");
     }
     DIST_ASSIGN(const InstallState s, load_state(layout_));
-    if (s.install_kind != "distributor") {
+    if (s.install_kind != "distributor" || !platform_supports_self_update()) {
         return fail(Errc::unsupported,
                     "in-app update apply is not supported for this installation (" + s.install_kind + ")");
     }
@@ -994,6 +1015,11 @@ Result<> UpdateClient::apply(const ApplyOptions& options) {
         updater_exe = layout_.cache_dir() / executable_name(updater_basename);
         DIST_TRY(fs::copy_file(src_helper, updater_exe, true));
         DIST_TRY(fs::set_permissions(updater_exe, 0755));
+#if defined(__APPLE__)
+        // Clear any inherited browser quarantine xattr on the copied helper
+        // (for non-sandboxed direct-download apps) before posix_spawn.
+        (void)::removexattr(updater_exe.c_str(), "com.apple.quarantine", 0);
+#endif
     } else if (!stdfs::is_regular_file(updater_exe, ec)) {
         return fail(Errc::not_found, "updater executable is missing: " + fs::to_utf8(updater_exe));
     }

@@ -58,7 +58,7 @@ Desktop targets automatically download the SHA-256-verified prebuilt
 `DISTRIBUTOR_SDK.json`) and cache it in `.dart_tool/hooks_runner/shared/` for
 offline reuse. Mobile and Web bundle **zero** native binaries.
 
-| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.4`) | Verification Status |
+| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.5`) | Verification Status |
 | --- | --- | --- | --- |
 | **Windows x64** | Yes (`-setup.exe`, detached updater, WinHTTP Range resume, rollback) | `767 KB` (static `/MT`) | **Natively tested on Windows 11 x64** |
 | **Windows ARM64** | Yes (same as Windows x64) | `695 KB` (static `/MT`) | **Cross-compiled + PE/ABI verified** (native ARM64 hardware runtime pending) |
@@ -89,7 +89,7 @@ compiler.
 
 ```yaml
 dependencies:
-  distributor_flutter: ^1.0.4
+  distributor_flutter: ^1.0.5
 ```
 
 ### Offline / Local Native Library Overrides

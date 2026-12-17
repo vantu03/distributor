@@ -1,3 +1,18 @@
+## 1.0.5
+
+- **Updated native C ABI engine (`libdistributor` v1.0.5)** across all 6 desktop
+  targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`,
+  `windows-x64`, `windows-arm64`) pinned by SHA-256 in `DISTRIBUTOR_SDK.json`.
+- **macOS App Sandbox auto-detection & clean fallback:**
+  - Automatically detects macOS App Sandbox (`APP_SANDBOX_CONTAINER_ID` /
+    `/Library/Containers/`) and reports `selfUpdateSupported = false` and
+    `inAppInstallSupported = false` (`check_only`), letting apps open their
+    external installer or Mac App Store URL cleanly instead of failing on
+    `posix_spawn` with `Operation not permitted`.
+  - Clears any inherited `com.apple.quarantine` extended attribute on the copied
+    `cache/distributor-updater` helper before launching in-place updates on
+    non-sandboxed macOS direct-download `.app` bundles.
+
 ## 1.0.4
 
 - **Updated native C ABI engine (`libdistributor` v1.0.4)** across all 6 desktop
