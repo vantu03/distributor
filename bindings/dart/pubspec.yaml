@@ -2,8 +2,11 @@ name: distributor
 description: >-
   Pure Dart FFI and Native Assets bindings for the Distributor native
   application update engine (libdistributor C ABI).
-version: 1.0.5
+version: 1.0.6
 publish_to: none
+
+executables:
+  distributor: distributor
 
 environment:
   sdk: ^3.14.0

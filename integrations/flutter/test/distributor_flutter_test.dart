@@ -6,10 +6,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('Prebuilt Native Assets loads libdistributor v1.0.5 with matching ABI and capabilities', () {
+  test('Prebuilt Native Assets loads libdistributor v1.0.6 with matching ABI and capabilities', () {
     expect(isDesktopNativeSupported, isTrue);
     expect(abiVersion, equals(1));
-    expect(libraryVersion, equals('1.0.5'));
+    expect(libraryVersion, equals('1.0.6'));
     expect(capabilities.https, isTrue);
     expect(capabilities.selfUpdate, isTrue);
     expect(capabilities.rollback, isTrue);

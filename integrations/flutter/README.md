@@ -8,11 +8,11 @@
 for Flutter**, backed by [Distributor](https://github.com/vantu03/distributor)'s
 C++26 core (`libdistributor`, ISO C11 ABI v1, 41 exported symbols).
 
-`distributor_flutter` is the **in-app runtime**. For desktop in-app
-self-updates, package your compiled Flutter desktop app with the standalone
-[`distributor` CLI](https://github.com/vantu03/distributor/releases/latest)
-(zero .NET, Rust, Python, Node.js, Inno Setup, WiX, `dpkg-deb`, or `rpmbuild`
-required).
+`distributor_flutter` provides **both** the headless in-app update runtime
+(`libdistributor`) **and** the built-in **`distributor` Dart CLI**
+(`dart run distributor_flutter:distributor ...`) — Flutter users no longer need
+to download or install a separate CLI binary manually (zero .NET, Rust, Python,
+Node.js, Inno Setup, WiX, `dpkg-deb`, or `rpmbuild` required).
 
 ---
 
@@ -58,7 +58,7 @@ Desktop targets automatically download the SHA-256-verified prebuilt
 `DISTRIBUTOR_SDK.json`) and cache it in `.dart_tool/hooks_runner/shared/` for
 offline reuse. Mobile and Web bundle **zero** native binaries.
 
-| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.5`) | Verification Status |
+| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.6`) | Verification Status |
 | --- | --- | --- | --- |
 | **Windows x64** | Yes (`-setup.exe`, detached updater, WinHTTP Range resume, rollback) | `767 KB` (static `/MT`) | **Natively tested on Windows 11 x64** |
 | **Windows ARM64** | Yes (same as Windows x64) | `695 KB` (static `/MT`) | **Cross-compiled + PE/ABI verified** (native ARM64 hardware runtime pending) |
@@ -89,14 +89,53 @@ compiler.
 
 ```yaml
 dependencies:
-  distributor_flutter: ^1.0.5
+  distributor_flutter: ^1.0.6
 ```
 
-### Offline / Local Native Library Overrides
-If your CI or local environment cannot reach GitHub Releases during build:
-- Pass `library_path` (`DISTRIBUTOR_LIBRARY_PATH=/path/to/libdistributor.*`)
-- Or pass `sdk_dir` (`DISTRIBUTOR_SDK_DIR=/path/to/extracted-sdk`)
-- Or opt into a local C++ build with `DISTRIBUTOR_LOCAL_BUILD=1` (`hooks.user_defines.distributor_flutter.local_build: true`)
+### Built-In Dart CLI (`dart run distributor_flutter:distributor`)
+
+Once `distributor_flutter` is in your `pubspec.yaml`, run every Distributor
+packaging, signing, delta, and release command directly through Dart — no manual
+CLI download required:
+
+```sh
+dart run distributor_flutter:distributor --help
+dart run distributor_flutter:distributor init --app-id com.example.myapp --name "MyApp"
+dart run distributor_flutter:distributor keygen
+dart run distributor_flutter:distributor package --input ./build/linux/x64/release/bundle --version 1.0.0 \
+  --format distpkg --format setup --format deb --format portable
+dart run distributor_flutter:distributor delta \
+  --from dist/1.0.0/MyApp-1.0.0-linux-x64-full.distpkg \
+  --to   dist/1.1.0/MyApp-1.1.0-linux-x64-full.distpkg
+dart run distributor_flutter:distributor release --channel stable
+```
+
+Or install globally:
+
+```sh
+flutter pub global activate distributor_flutter
+distributor --help
+```
+
+On first CLI run, `distributor_flutter` automatically downloads the
+SHA-256-verified native `distributor` toolchain (`distributor` +
+`distributor-launcher` + `distributor-updater` + `distributor-cli-shim`) for
+your host OS/arch from GitHub Releases and caches it per-user
+(`~/.cache/distributor_flutter/cli`, `~/Library/Caches/distributor_flutter/cli`,
+or `%LOCALAPPDATA%\distributor_flutter\cli`). Shipped Flutter apps continue to
+bundle **only** the compact `libdistributor` runtime library (`0.7–1.8 MB`),
+never the CLI toolchain.
+
+### Offline / Local Native Library & CLI Overrides
+If your CI or local environment cannot reach GitHub Releases during build or packaging:
+- **Runtime SDK (`hook/build.dart`):**
+  - `library_path` (`DISTRIBUTOR_LIBRARY_PATH=/path/to/libdistributor.*`)
+  - `sdk_dir` (`DISTRIBUTOR_SDK_DIR=/path/to/extracted-sdk`)
+  - `local_build: true` (`DISTRIBUTOR_LOCAL_BUILD=1`)
+- **CLI runner (`bin/distributor.dart`):**
+  - `DISTRIBUTOR_CLI_BIN=/path/to/distributor`
+  - `DISTRIBUTOR_CLI_DIR=/path/to/bin-dir`
+  - `DISTRIBUTOR_CACHE_DIR=/path/to/cache-dir`
 
 ---
 
@@ -200,15 +239,14 @@ if (result != null && result.hasUpdate) {
 
 ### 4. Packaging Your Flutter Desktop App for In-App Updates
 
-Download the `distributor` CLI from
-[GitHub Releases](https://github.com/vantu03/distributor/releases/latest), build
-your Flutter desktop release, and package it so `distributor-updater` and your
-Ed25519 trust root are embedded automatically:
+Build your Flutter desktop release and package it straight from your Flutter
+project using `dart run distributor_flutter:distributor` — `distributor-updater`
+and your Ed25519 trust root are embedded automatically:
 
 ```sh
-distributor init --app-id com.example.myapp --name "MyApp"
-distributor keygen
-distributor package --input ./build/linux/x64/release/bundle --version 1.0.0 \
+dart run distributor_flutter:distributor init --app-id com.example.myapp --name "MyApp"
+dart run distributor_flutter:distributor keygen
+dart run distributor_flutter:distributor package --input ./build/linux/x64/release/bundle --version 1.0.0 \
   --format distpkg --format setup --format deb --format portable
 ```
 

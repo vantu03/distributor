@@ -1,0 +1,78 @@
+{
+  "version": "1.0.6",
+  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.6",
+  "targets": {
+    "linux-x64": {
+      "archive": "distributor-cli-1.0.6-linux-x64.tar.gz",
+      "executableRelativePath": "bin/distributor",
+      "archiveSize": 4077594,
+      "archiveSha256": "935f8ac6fdbdf0f58314eb638299aec3bb952dc4023bca586c6cf7e963bb8029",
+      "filesSha256": {
+        "bin/distributor": "7f044efde6fb1a17f94a1f7b32697c088c2f781efabd6bf0a2ad4a8bd1224844",
+        "bin/distributor-cli-shim": "ebb59f2038d1607db57bb3bc73f3233b7d46edd7122c834bdddbdadf206bca0d",
+        "bin/distributor-launcher": "a100f28d26372b86dc9f33cfef9293cb80279f677b7b4b24bd7cd755abf2aea2",
+        "bin/distributor-updater": "38746a1bb9c8b97cddaa131bd32bee991c42986d3de0037095c171cd8f816285"
+      }
+    },
+    "linux-arm64": {
+      "archive": "distributor-cli-1.0.6-linux-arm64.tar.gz",
+      "executableRelativePath": "bin/distributor",
+      "archiveSize": 3640488,
+      "archiveSha256": "3bca6e5931adf2bcfc08924a64b2c9bc2dc2bb600d1ce660d53d794b50881f55",
+      "filesSha256": {
+        "bin/distributor": "24b8975f95793be9b376e9aa684f87d3831ee07bcd575b039c6a82764e9a389f",
+        "bin/distributor-cli-shim": "b1c60f18b24609fe6f020bee018bc2247d0ff55507b527aeb812fe9ec0c45cc0",
+        "bin/distributor-launcher": "de63be844e84fe496afb8727cd9594dd21416e5ca7cefc8bdf0ed34dfa39ada4",
+        "bin/distributor-updater": "84b16b928713664bc9964b7a0f94fab393011ae70a2f6131c0bb8dd84f1f860e"
+      }
+    },
+    "macos-arm64": {
+      "archive": "distributor-cli-1.0.6-macos-arm64.tar.gz",
+      "executableRelativePath": "bin/distributor",
+      "archiveSize": 1719513,
+      "archiveSha256": "abea313277ac8e857023408848e8a6a32cbecec74d93ace1ee836fe825d89e40",
+      "filesSha256": {
+        "bin/distributor": "a3290edb37dcf267c993cdbb4cdb99904233253f2d1445405b1875b8008e645d",
+        "bin/distributor-cli-shim": "2564da4a83f5161f2ab859a75dbdbe7da3868f9fdad6a91e293793e9a5954fb9",
+        "bin/distributor-launcher": "9f381fa2982ccceaf0f3beafcd189cb1397751c06727c9a2274a634175dab5d5",
+        "bin/distributor-updater": "5f4f7ff2d715ce6370442b37cf6c0350497376abc7ce7f943fb99bced8bfd65e"
+      }
+    },
+    "macos-x64": {
+      "archive": "distributor-cli-1.0.6-macos-x64.tar.gz",
+      "executableRelativePath": "bin/distributor",
+      "archiveSize": 2126631,
+      "archiveSha256": "11ecb89df69c935dd59bdb60686bc1932075ff3641a4cf4b64879fa16f5abb71",
+      "filesSha256": {
+        "bin/distributor": "890b9eeb709424d962e0498108177901d28839669a575bcd7dbcca81425147ec",
+        "bin/distributor-cli-shim": "2adab0374f5dd2fef62b998a539fe911600991e565a93cad652eefaafcebf218",
+        "bin/distributor-launcher": "0597eb130e647dc2d61d93085c7e8ff6b8a9cb41bfec8eecbd609a73f35500aa",
+        "bin/distributor-updater": "4858769f56dd553e073aec4e8fa6203875276b38ac12b8e0480c4ca2ce328e5f"
+      }
+    },
+    "windows-x64": {
+      "archive": "distributor-cli-1.0.6-windows-x64.zip",
+      "executableRelativePath": "bin/distributor.exe",
+      "archiveSize": 2855186,
+      "archiveSha256": "aebb47d89e0ccedd5d77219533e34c083a6529517512e5699090304a0e0ab57c",
+      "filesSha256": {
+        "bin/distributor-cli-shim.exe": "79c81d4f6e2602647f55da9d7ec6c800de3e0c01aa05b6f2482b4da0e82407be",
+        "bin/distributor-launcher.exe": "0c8093d109340b90b384f7c07afb58ef4e60cdf19e7e32bfb61e5a6ca0ce140d",
+        "bin/distributor-updater.exe": "eaa7a955aab1f05b2bd54d25049fc2cdb8170ab4ca8fb7731ad1ad9f7ce85b99",
+        "bin/distributor.exe": "428a879bd10f096c4f989471512903237c829a34fefa519d6d07fbc09d8ac37c"
+      }
+    },
+    "windows-arm64": {
+      "archive": "distributor-cli-1.0.6-windows-arm64.zip",
+      "executableRelativePath": "bin/distributor.exe",
+      "archiveSize": 2590963,
+      "archiveSha256": "e7cfeadd0afbfabe12ebdb0b040410fa672355c8ad4214e7e6b6308e9b40a980",
+      "filesSha256": {
+        "bin/distributor-cli-shim.exe": "11aa0368196102f5ab0d2aa1bacedf44d0916217bf5cef78c26d2d89cbb744f2",
+        "bin/distributor-launcher.exe": "9b132fc6f732a37462073031ea4d830da081cadf55410924a425ccd30de4e0dc",
+        "bin/distributor-updater.exe": "d1999baea63527caebe7dfa64f6f7eb9a2910f0de7fdb07789ad859516cbb8e5",
+        "bin/distributor.exe": "2eba8ed63acd017541ad5f305bb6397e87badf44cfd0b854652de71ed37d8bc7"
+      }
+    }
+  }
+}

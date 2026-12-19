@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6
+
+- **Built-in Dart CLI for Flutter & Dart users (`dart run distributor_flutter:distributor`):**
+  - Added `bin/distributor.dart` and `executables: distributor` to both `integrations/flutter` (`distributor_flutter`) and `bindings/dart` (`distributor`), eliminating the need for Flutter developers to manually download a separate `distributor` CLI binary.
+  - Extended `scripts/pack_prebuilt_sdk.py` to produce deterministic, SHA-256-verified `distributor-cli-<version>-<target>.{tar.gz,zip}` bundles (containing `distributor`, `distributor-launcher`, `distributor-updater`, `distributor-cli-shim`) alongside `distributor-sdk-*`, generating `DISTRIBUTOR_CLI.json` and compiled-in `cli_manifest.g.dart` (for both JIT `dart run` and AOT `dart install`).
+  - Downloads and verifies the host CLI toolchain lazily on first CLI invocation into the per-user cache (`~/.cache/distributor_flutter/cli`, `~/Library/Caches/distributor_flutter/cli`, `%LOCALAPPDATA%\distributor_flutter\cli`), while keeping shipped Flutter app bundles lean (`hook/build.dart` bundles only `libdistributor`).
+- **Published public `v1.0.6` SDK & CLI archives:** All 6 desktop targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`) on GitHub Releases and `distributor_flutter 1.0.6` on pub.dev.
+
 ## 1.0.5
 
 - **macOS App Sandbox detection & clean check-only fallback:**

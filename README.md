@@ -72,11 +72,11 @@ Strict vcpkg Manifest Mode (static PIC dependencies; zero system/Homebrew leak)
 
 ---
 
-## Platform & Format Support Matrix (v1.0.4)
+## Platform & Format Support Matrix (v1.0.6)
 
 Distributor distinguishes strictly between **natively tested on hardware**, **cross-compiled / QEMU-verified**, and **unit-tested** targets.
 
-| Target | Packaging Formats | In-App Self-Update Mechanism | Prebuilt SDK Size (`v1.0.4`) | Verification Status |
+| Target | Packaging Formats | In-App Self-Update Mechanism | Prebuilt SDK Size (`v1.0.6`) | Verification Status |
 | --- | --- | --- | --- | --- |
 | **Windows x64** | `.distpkg`, `.distdelta`, `-setup.exe` (GUI + icon/VERSIONINFO), `.zip`, `signtool` | Per-user `%LOCALAPPDATA%\Programs\<id>`, detached `distributor-updater.exe`, WinHTTP Range resume, Start Menu/Desktop/ARP integration, clean self-uninstall | `767 KB` (`.zip`, static `/MT` CRT) | **Natively tested on Windows 11 x64** (`13/13` CTest, `dumpbin` 41/41 ABI audit, Dart + Flutter tests) |
 | **Windows ARM64** | Same as Windows x64 | Same as Windows x64 | `695 KB` (`.zip`, static `/MT` CRT) | **Cross-compiled on Windows x64** (`2/2` cross CTest + `AA64` PE/ABI audit on all 5 binaries; native ARM64 hardware runtime pending) |
@@ -138,12 +138,22 @@ No packaging/update tool is best for every team. The table below compares Distri
 **Flutter (`pub.dev`):**
 ```yaml
 dependencies:
-  distributor_flutter: ^1.0.4
+  distributor_flutter: ^1.0.6
 ```
-Desktop builds automatically download the SHA-256-pinned `libdistributor` binary for the target OS/arch via Dart Native Assets (`hook/build.dart`) and cache it locally for offline reuse; iOS, Android, and Web bundle zero native binaries. See [integrations/flutter/README.md](integrations/flutter/README.md) and [docs/flutter-integration.md](docs/flutter-integration.md).
+Desktop builds automatically download the SHA-256-pinned `libdistributor` binary for the target OS/arch via Dart Native Assets (`hook/build.dart`) and cache it locally for offline reuse; iOS, Android, and Web bundle zero native binaries. Flutter projects also get the built-in Dart CLI directly with zero separate install:
+
+```sh
+dart run distributor_flutter:distributor --help
+dart run distributor_flutter:distributor init --app-id com.example.myapp --name "MyApp"
+dart run distributor_flutter:distributor keygen
+dart run distributor_flutter:distributor package --input ./build/linux/x64/release/bundle --version 1.0.0 \
+  --format distpkg --format setup --format deb --format portable
+```
+
+See [integrations/flutter/README.md](integrations/flutter/README.md) and [docs/flutter-integration.md](docs/flutter-integration.md).
 
 **C / C++17+ / Qt (CMake):**
-Download and extract the matching `distributor-sdk-1.0.4-<os>-<arch>.{tar.gz,zip}` archive from [GitHub Releases](https://github.com/vantu03/distributor/releases/latest) (verified against `SHA256SUMS.txt`), then point `CMAKE_PREFIX_PATH` at it:
+Download and extract the matching `distributor-sdk-1.0.6-<os>-<arch>.{tar.gz,zip}` (and optional `distributor-cli-1.0.6-<os>-<arch>.{tar.gz,zip}`) archive from [GitHub Releases](https://github.com/vantu03/distributor/releases/latest) (verified against `SHA256SUMS.txt`), then point `CMAKE_PREFIX_PATH` at it:
 
 ```cmake
 find_package(Distributor CONFIG REQUIRED)

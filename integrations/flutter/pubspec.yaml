@@ -3,8 +3,11 @@ description: >-
   Headless native app updater and cross-platform distribution SDK for Flutter
   (Windows, macOS, Linux in-app updates & rollback; check-only on iOS, Android,
   Web).
-version: 1.0.5
+version: 1.0.6
 repository: https://github.com/vantu03/distributor
+
+executables:
+  distributor: distributor
 
 topics:
   - auto-update

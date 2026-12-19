@@ -1,3 +1,27 @@
+## 1.0.6
+
+- **Built-in Dart CLI (`dart run distributor_flutter:distributor`):**
+  - Added pure-Dart executable entrypoint (`bin/distributor.dart` +
+    `executables: distributor`) so Flutter and Dart developers can run every
+    packaging, signing, delta, verification, and release command directly via
+    `dart run distributor_flutter:distributor ...` (or
+    `flutter pub global activate distributor_flutter`) without downloading or
+    installing a standalone CLI separately.
+  - On first invocation, lazily downloads and caches the SHA-256-verified native
+    `distributor` CLI toolchain (`distributor`, `distributor-launcher`,
+    `distributor-updater`, `distributor-cli-shim`) for the host OS/arch
+    (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`,
+    `windows-arm64`) pinned in `DISTRIBUTOR_CLI.json` and compiled-in
+    `cli_manifest.g.dart` (supporting both `dart run` JIT and `dart install`
+    AOT).
+  - Keeps shipped Flutter app bundles lean: `hook/build.dart` still bundles
+    **only** `libdistributor`, never the CLI toolchain.
+  - Supports offline/CI overrides (`DISTRIBUTOR_CLI_BIN`, `DISTRIBUTOR_CLI_DIR`,
+    `DISTRIBUTOR_CACHE_DIR`, `DISTRIBUTOR_CLI_MANIFEST`) and transparent stdio,
+    `--json`, signal forwarding, and exit code passthrough.
+- **Updated native C ABI engine (`libdistributor` v1.0.6)** and prebuilt CLI
+  archives across all 6 desktop targets pinned by SHA-256.
+
 ## 1.0.5
 
 - **Updated native C ABI engine (`libdistributor` v1.0.5)** across all 6 desktop

@@ -1,49 +1,49 @@
 {
-  "version": "1.0.5",
+  "version": "1.0.6",
   "abiVersion": 1,
-  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.5",
+  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.6",
   "targets": {
     "linux-x64": {
-      "archive": "distributor-sdk-1.0.5-linux-x64.tar.gz",
+      "archive": "distributor-sdk-1.0.6-linux-x64.tar.gz",
       "libraryRelativePath": "lib/libdistributor.so.1",
       "archiveSize": 1832108,
-      "archiveSha256": "d5ed1d752c7cca642e357cbec7df7f7ee3e75e3ee832ea124ebbe919ee908d04",
-      "librarySha256": "adb377f47ec1178f716f1b0abc6dd1ca5d0faeccb8da2e054bfe13ef666a9a28"
+      "archiveSha256": "600b77b454d73913a6e5aadcf4c692bdc064b88d5022372b7aded6f5e9ebef0d",
+      "librarySha256": "ce58ebe04a7b43d523cf3aa2678c3932abebb26bd7819df4df73b451b66b529a"
     },
     "linux-arm64": {
-      "archive": "distributor-sdk-1.0.5-linux-arm64.tar.gz",
+      "archive": "distributor-sdk-1.0.6-linux-arm64.tar.gz",
       "libraryRelativePath": "lib/libdistributor.so.1",
       "archiveSize": 1674003,
-      "archiveSha256": "5d56ac8280235b0cee8b99d35de9bd252883417d33e96414af7b63cdad280de1",
-      "librarySha256": "e11d543d0ec19663c3793b9c2e7ddeb6a705e220b35962271e8751098c248e05"
+      "archiveSha256": "e9e0b4a56db62c70cf6ea46c7ac4f05da6dd8c3107f659b656ad9a8bad4c8fe9",
+      "librarySha256": "02744ca3ddd8d1bc065f59f939eaf0ece151de4ad93bd385434a23e564282906"
     },
     "macos-arm64": {
-      "archive": "distributor-sdk-1.0.5-macos-arm64.tar.gz",
+      "archive": "distributor-sdk-1.0.6-macos-arm64.tar.gz",
       "libraryRelativePath": "lib/libdistributor.1.dylib",
-      "archiveSize": 1061529,
-      "archiveSha256": "1c930f686de98191370f6bae19ee0369fddf0b4b5f9f2e4c3040092dc8cfcf60",
-      "librarySha256": "2fcbf6791ba55af38a304dcca4fdd27c0121fba1de171fbd373b2f2e1def6f49"
+      "archiveSize": 1061532,
+      "archiveSha256": "ab9806587ee3ba82265d781263081bba8553f1565794c1acaf81f74d083d91ff",
+      "librarySha256": "366346fe129823f419c1c969e96247885ce55929153ed9b6efb86c291a89521a"
     },
     "macos-x64": {
-      "archive": "distributor-sdk-1.0.5-macos-x64.tar.gz",
+      "archive": "distributor-sdk-1.0.6-macos-x64.tar.gz",
       "libraryRelativePath": "lib/libdistributor.1.dylib",
-      "archiveSize": 1242444,
-      "archiveSha256": "d7310117b19494161d8fbf65ba0cfdc40c5a017096f929bfbca28aadf4333100",
-      "librarySha256": "49b02d060db9acf88fe7507aa9c3a3a59cef6be7cf933f34fc0c630bf7c2e15b"
+      "archiveSize": 1242445,
+      "archiveSha256": "b8b2ea13693d5acd98adf8743a97341c9188bcef6f364b21203f352fef392565",
+      "librarySha256": "be01252b6baea3ae192756bf24b278313259adf311ed30e1a191bcbb6c484213"
     },
     "windows-x64": {
-      "archive": "distributor-sdk-1.0.5-windows-x64.zip",
+      "archive": "distributor-sdk-1.0.6-windows-x64.zip",
       "libraryRelativePath": "bin/distributor.dll",
-      "archiveSize": 784478,
-      "archiveSha256": "ed2a96be2a1ffde44004a73529e249ffe428ddd9d5c6fed79db7ba62518383f1",
-      "librarySha256": "c239f7727adfedfe5e85bc892a0e78c86656cbc0da1efdd782d8e8f20df4644c"
+      "archiveSize": 784477,
+      "archiveSha256": "8931f3e1a0f68562cb28ce710c168fd06f5bead07ab98e071afd70526608d345",
+      "librarySha256": "17e966c83aa35c28c154e25d8ae67a4871ba356a2d2e8036af152f5cc964da23"
     },
     "windows-arm64": {
-      "archive": "distributor-sdk-1.0.5-windows-arm64.zip",
+      "archive": "distributor-sdk-1.0.6-windows-arm64.zip",
       "libraryRelativePath": "bin/distributor.dll",
       "archiveSize": 711566,
-      "archiveSha256": "64439c12d31c56539cb397288d7675b928540b32737a6a716cec9700ea5971b4",
-      "librarySha256": "8d0f14a8ec0dce70c49571ead626527bbf2630fbc6e7b307d262e456c6aa5953"
+      "archiveSha256": "79b78c561f3c7b6953f5d098cfaad4b56c38ac9161e45e66e02eff35901374a5",
+      "librarySha256": "716a0172f9ad967bc614f269977112958d57483577a0635b32f7a40974ea9987"
     }
   }
 }
