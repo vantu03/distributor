@@ -25,7 +25,15 @@ Future<void> main(List<String> args) async {
     }
     stdout.writeln('Update ${update.version} available (${update.downloadSize} bytes).');
     await for (final p in client.downloadUpdatesStream()) {
-      stdout.write('\rDownloading ${p.percent}% (${p.received}/${p.total})');
+      final mbPerSec = (p.bytesPerSecond / (1024 * 1024)).toStringAsFixed(2);
+      final eta = p.remainingSeconds != null
+          ? ' ~${p.remainingSeconds!.ceil()}s'
+          : '';
+      stdout.write(
+        '\r[${p.stage.name}${p.usingDelta ? ':delta' : ':full'}] '
+        '${p.percent}% (${p.receivedBytes}/${p.totalBytes}) '
+        '$mbPerSec MB/s$eta',
+      );
     }
     stdout.writeln('\nStaged. Applying and restarting...');
     client.apply(restart: true);

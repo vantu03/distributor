@@ -21,9 +21,13 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_evaluate_update;
     distributor_get_update_info;
     distributor_download;
+    distributor_progress_info_init;
+    distributor_download_ex;
     distributor_check_async;
     distributor_check_async_with_options;
     distributor_download_async;
+    distributor_download_async_ex;
+    distributor_operation_pop_progress;
     distributor_operation_cancel;
     distributor_operation_wait;
     distributor_operation_error;

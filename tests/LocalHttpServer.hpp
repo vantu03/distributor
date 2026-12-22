@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -88,6 +89,10 @@ public:
     // Fault injection & auth verification knobs.
     void fail_next_with_503(int count) { fail_503_.store(count); }
     void truncate_first_package_at(std::uint64_t bytes) { truncate_pkg_at_.store(bytes); }
+    void ignore_range(bool enabled) { ignore_range_.store(enabled); }
+    void omit_content_length(bool enabled) { omit_content_length_.store(enabled); }
+    void throttle_bytes_per_second(std::uint64_t bps) { throttle_bps_.store(bps); }
+    void set_chunk_size(std::size_t bytes) { chunk_size_.store(bytes == 0 ? 65536 : bytes); }
     void require_header(std::string lower_substring) {
         const std::scoped_lock lk(auth_mu_);
         required_header_ = std::move(lower_substring);
@@ -110,7 +115,7 @@ private:
 #endif
     }
 
-    static void send_all(SocketFd fd, std::string_view data) {
+    static bool send_all_checked(SocketFd fd, std::string_view data) {
         while (!data.empty()) {
 #if defined(_WIN32)
             const int want = static_cast<int>(std::min<std::size_t>(data.size(), 1u << 20));
@@ -120,10 +125,13 @@ private:
 #else
             const ssize_t n = ::send(fd, data.data(), data.size(), 0);
 #endif
-            if (n <= 0) return;
+            if (n <= 0) return false;
             data.remove_prefix(static_cast<std::size_t>(n));
         }
+        return true;
     }
+
+    static void send_all(SocketFd fd, std::string_view data) { (void)send_all_checked(fd, data); }
 
     void handle(SocketFd client) {
         std::string req;
@@ -189,9 +197,12 @@ private:
             const auto dash = lower_req.find('-', rpos + 15);
             if (dash != std::string::npos) {
                 try {
-                    start = std::stoull(lower_req.substr(rpos + 15, dash - (rpos + 15)));
-                    has_range = true;
+                    const auto requested = std::stoull(lower_req.substr(rpos + 15, dash - (rpos + 15)));
                     range_requests_.fetch_add(1);
+                    if (!ignore_range_.load()) {
+                        start = requested;
+                        has_range = true;
+                    }
                 } catch (...) {
                 }
             }
@@ -206,26 +217,54 @@ private:
             const auto cut = truncate_pkg_at_.exchange(0);
             if (cut > 0 && cut < remaining) send_limit = cut;
         }
+        const bool omit_cl = omit_content_length_.load();
         std::string hdr;
         if (has_range) {
-            hdr = std::format(
-                "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\n"
-                "Content-Length: {}\r\nConnection: close\r\n\r\n",
-                start, total - 1, total, remaining);
+            if (omit_cl) {
+                hdr = std::format(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/*\r\n"
+                    "Connection: close\r\n\r\n",
+                    start, total - 1);
+            } else {
+                hdr = std::format(
+                    "HTTP/1.1 206 Partial Content\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {}-{}/{}\r\n"
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    start, total - 1, total, remaining);
+            }
         } else {
-            hdr = std::format(
-                "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", total);
+            if (omit_cl) {
+                hdr = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+            } else {
+                hdr = std::format(
+                    "HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", total);
+            }
         }
         send_all(client, hdr);
         (void)file->seek(start);
-        std::vector<std::byte> chunk(65536);
+        const std::size_t csize = chunk_size_.load();
+        const std::uint64_t bps = throttle_bps_.load();
+        std::vector<std::byte> chunk(csize);
         std::uint64_t sent = 0;
-        while (sent < send_limit) {
+        const auto send_start = std::chrono::steady_clock::now();
+        while (sent < send_limit && !stopping_.load()) {
             const auto want = static_cast<std::size_t>(std::min<std::uint64_t>(chunk.size(), send_limit - sent));
             auto got = file->read(std::span(chunk).first(want));
             if (!got || *got == 0) break;
-            send_all(client, std::string_view(reinterpret_cast<const char*>(chunk.data()), *got));
+            if (!send_all_checked(client, std::string_view(reinterpret_cast<const char*>(chunk.data()), *got))) {
+                break;
+            }
             sent += *got;
+            if (bps > 0 && sent < send_limit) {
+                const auto expected_us =
+                    static_cast<std::int64_t>((static_cast<double>(sent) / static_cast<double>(bps)) * 1'000'000.0);
+                const auto deadline = send_start + std::chrono::microseconds(expected_us);
+                while (!stopping_.load() && std::chrono::steady_clock::now() < deadline) {
+                    const auto rem = deadline - std::chrono::steady_clock::now();
+                    std::this_thread::sleep_for(
+                        std::min(rem, std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                          std::chrono::milliseconds(10))));
+                }
+            }
         }
     }
 
@@ -255,6 +294,10 @@ private:
     std::atomic<int> range_requests_{0};
     std::atomic<int> fail_503_{0};
     std::atomic<std::uint64_t> truncate_pkg_at_{0};
+    std::atomic<bool> ignore_range_{false};
+    std::atomic<bool> omit_content_length_{false};
+    std::atomic<std::uint64_t> throttle_bps_{0};
+    std::atomic<std::size_t> chunk_size_{65536};
     std::mutex auth_mu_;
     std::string required_header_;
     std::thread thread_;

@@ -42,6 +42,15 @@ int main(void) {
     memset(&zero, 0, sizeof zero);
     CHECK(distributor_context_create(&zero, &ctx) == DISTRIBUTOR_E_INVALID_ARGUMENT);
 
+    /* Extended progress APIs compile in strict C11 and validate NULL inputs. */
+    distributor_progress_info pinfo;
+    distributor_progress_info_init(&pinfo);
+    CHECK(pinfo.struct_size == sizeof pinfo);
+    CHECK(pinfo.remaining_seconds < 0.0);
+    CHECK(distributor_download_ex(NULL, NULL, NULL) == DISTRIBUTOR_E_INVALID_ARGUMENT);
+    CHECK(distributor_download_async_ex(NULL, NULL, NULL, NULL, NULL) == DISTRIBUTOR_E_INVALID_ARGUMENT);
+    CHECK(distributor_operation_pop_progress(NULL, &pinfo) == 0);
+
     /* NULL handles are tolerated by destroy/free/cancel. */
     distributor_context_destroy(NULL);
     distributor_operation_cancel(NULL);

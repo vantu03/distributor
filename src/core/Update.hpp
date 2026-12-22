@@ -2,6 +2,7 @@
 // In-application update client: check, download, verify, stage, apply.
 #pragma once
 
+#include "core/ProgressTracker.hpp"
 #include "core/State.hpp"
 #include "foundation/Http.hpp"
 #include "foundation/Runtime.hpp"
@@ -139,7 +140,8 @@ public:
     [[nodiscard]] Result<UpdateInfo> evaluate_remote_release(const RemoteReleaseInput& input);
     // Downloads (resumable), verifies and stages `update`; afterwards the
     // update is "pending" and is activated by apply() or the next launch.
-    [[nodiscard]] Result<> download(const UpdateInfo& update, const ProgressFn& progress, const CancelToken& cancel);
+    [[nodiscard]] Result<> download(const UpdateInfo& update, const UpdateProgressFn& progress,
+                                    const CancelToken& cancel);
     // Hands the pending update to the native updater, which waits for this
     // process to exit. The caller is responsible for exiting afterwards.
     [[nodiscard]] Result<> apply(const ApplyOptions& options);

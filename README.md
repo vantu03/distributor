@@ -4,12 +4,12 @@
 [![pub.dev](https://img.shields.io/pub/v/distributor_flutter)](https://pub.dev/packages/distributor_flutter)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**Distributor** is an independent, MIT-licensed **C++26 application packaging CLI and headless native update engine** for desktop applications, with check-only version detection on mobile and web.
+**Distributor** is an independent, MIT-licensed **C++26 application packaging CLI and native self-update engine with full custom-UI control** for desktop applications, with check-only version detection on mobile and web.
 
 It combines two distinct concerns under one codebase without depending on Velopack, Sparkle, .NET, Rust/Cargo, Electron, Inno Setup, WiX, NSIS, Fastforge, Node.js, Python, `dpkg-deb`, `rpmbuild`, or `mksquashfs`:
 
 1. **Packaging & Release Tooling (`distributor` CLI):** Builds signed update archives (`.distpkg`), binary deltas (`.distdelta`), self-extracting installers (`-setup.exe` / `-setup`), macOS `.dmg` / `.pkg` / Universal `lipo` bundles, and clean-room Linux `.deb` / `.rpm` / `SquashFS` / `AppImage` / `.tar.zst` packages.
-2. **Headless Update-Check & Self-Update Runtime (`libdistributor`):** A single shared library exporting a strict **ISO C11 ABI (`41` symbols, ABI v1)** for C, C++17+, Qt, Dart, and Flutter (`distributor_flutter`) applications.
+2. **Self-Managed-UI Update Runtime (`libdistributor`):** A single shared library exporting a strict **ISO C11 ABI (`45` symbols, 100% ABI v1 backwards-compatible)** for C, C++17+, Qt, Dart, and Flutter (`distributor_flutter`) applications. Distributor Core is the single source of truth for real-time download progress, smoothed wire speed, ETA, HTTP Range resume, delta fallback, verification, and update lifecycle stages — while your application owns 100% of its UI.
 
 ---
 
@@ -18,7 +18,7 @@ It combines two distinct concerns under one codebase without depending on Velopa
 To evaluate Distributor accurately, it helps to separate what it **owns** from what it **intentionally leaves to the host application**:
 
 ### What Distributor Owns
-- **Headless in-app update API (`libdistributor`):** Version checking, Ed25519 + SHA-256 verification, TUF-inspired root key rotation, HTTP Range resume, binary delta patching with automatic full-package fallback, atomic installation, trial supervision, and 1-step rollback.
+- **Self-managed-UI in-app update API (`libdistributor`):** Version checking, Ed25519 + SHA-256 verification, TUF-inspired root key rotation, HTTP Range resume (including clean Range-ignore `200 OK` fallback and header-discovered `Content-Length` across WinHTTP and `libcurl`), real-time Core progress & lifecycle telemetry (`received_bytes`, `total_bytes`, `resumed_bytes`, wire-only smoothed `bytes_per_second`, `elapsed_ms`, `remaining_seconds`, `stage`, `using_delta`), binary delta patching with automatic full-package fallback, atomic installation, trial supervision, and 1-step rollback.
 - **Explicit user control by default:** `auto_update` defaults to `false` (`0`). Update checks return plain data (`available`, `version`, `download_url`, `in_app_install_supported`, `using_delta`). Distributor never renders in-app UI, never silently auto-updates, never auto-restarts without an explicit `apply` call, and never auto-opens browser or app-store URLs.
 - **Backend independence:** Applications can either use Distributor's signed `manifest.json` / `release.<channel>.json` indexes **or** call their own HTTP backend (e.g. `Dio`, `reqwest`, `libcurl`) and pass typed release fields straight into `distributor_evaluate_update()`.
 - **Non-installer platform contract:** On iOS, Android, Web, Store-managed installs, read-only DMG mounts (`/Volumes/`), Gatekeeper `AppTranslocation` paths, or unmanaged dev builds, checks still detect new versions and return `in_app_install_supported = false` alongside `download_url` so the app decides how to respond.
@@ -49,11 +49,11 @@ Strict vcpkg Manifest Mode (static PIC dependencies; zero system/Homebrew leak)
   └── Distributor::Packagers    C++26 (CLI-only, never linked into runtime):
                                 native .deb, .rpm v4, SquashFS 4.0, AppImage Type-2
         │
-        ├── libdistributor.{so.1,1.dylib,dll}   Single public C ABI (41 exported symbols)
+        ├── libdistributor.{so.1,1.dylib,dll}   Single public C ABI (45 exported symbols, ABI v1)
         │     ├── bindings/c/include/distributor/distributor.h    (ISO C11 ABI)
         │     ├── bindings/c/include/distributor/distributor.hpp  (header-only C++17+ RAII)
         │     ├── bindings/dart/                                  (pure Dart FFI + Native Assets)
-        │     └── integrations/flutter/                           (headless Flutter SDK on pub.dev)
+        │     └── integrations/flutter/                           (self-managed-UI Flutter SDK on pub.dev)
         └── Standalone Native Executables
               ├── distributor            Build, package, lipo, sign, delta, release, verify CLI
               ├── distributor-launcher   Stable entry point, trial supervision, auto-rollback
@@ -67,23 +67,23 @@ Strict vcpkg Manifest Mode (static PIC dependencies; zero system/Homebrew leak)
 | --- | --- | --- |
 | **1. Check** | App backend (`Dio`/`http`) + `evaluate_update()` **or** `check_with_options()` | Compares SemVer, validates channel/OS/arch, verifies signatures/expiry when using signed indexes, and reports `available`, `mandatory`, `using_delta`, `in_app_install_supported`. |
 | **2. Decide UI** | Host Application | Shows release notes / progress / prompts on its own terms. No silent downloads or forced restarts. |
-| **3. Download & Verify** | Native `libdistributor` | Streams `.distdelta` (if matching) or `.distpkg` directly to disk with HTTP Range resume, verifies SHA-256 + Ed25519 natively, and automatically falls back from delta to full `.distpkg` on any patch/network error. |
+| **3. Download, Progress & Verify** | Native `libdistributor` | Streams `.distdelta` (if matching) or `.distpkg` directly to disk with HTTP Range resume, emits throttled (~100 ms) Core-computed progress (`received_bytes`, `total_bytes`, `resumed_bytes`, smoothed wire `bytes_per_second`, ETA, and exact stage `downloading` → `verifying` → `applying_delta` / `falling_back_to_full` → `extracting` → `completed`), verifies SHA-256 + Ed25519 natively, and falls back from delta to full `.distpkg` automatically. |
 | **4. Apply & Rollback** | Native `distributor-updater` + `distributor-launcher` | Waits for app exit (never kills the app), atomically commits the new version (or swaps `.app` via `renamex_np` / Linux dir swap), keeps 1-step rollback backup, and automatically rolls back + blocklists a broken release if it crashes before calling `mark_healthy()`. |
 
 ---
 
-## Platform & Format Support Matrix (v1.0.6)
+## Platform & Format Support Matrix (v1.0.7)
 
 Distributor distinguishes strictly between **natively tested on hardware**, **cross-compiled / QEMU-verified**, and **unit-tested** targets.
 
-| Target | Packaging Formats | In-App Self-Update Mechanism | Prebuilt SDK Size (`v1.0.6`) | Verification Status |
+| Target | Packaging Formats | In-App Self-Update Mechanism | Prebuilt SDK Size (`v1.0.7`) | Verification Status |
 | --- | --- | --- | --- | --- |
-| **Windows x64** | `.distpkg`, `.distdelta`, `-setup.exe` (GUI + icon/VERSIONINFO), `.zip`, `signtool` | Per-user `%LOCALAPPDATA%\Programs\<id>`, detached `distributor-updater.exe`, WinHTTP Range resume, Start Menu/Desktop/ARP integration, clean self-uninstall | `767 KB` (`.zip`, static `/MT` CRT) | **Natively tested on Windows 11 x64** (`13/13` CTest, `dumpbin` 41/41 ABI audit, Dart + Flutter tests) |
-| **Windows ARM64** | Same as Windows x64 | Same as Windows x64 | `695 KB` (`.zip`, static `/MT` CRT) | **Cross-compiled on Windows x64** (`2/2` cross CTest + `AA64` PE/ABI audit on all 5 binaries; native ARM64 hardware runtime pending) |
-| **macOS ARM64** | `.distpkg`, `.distdelta`, `.dmg` (`540×320` HFS+ drag-and-drop + volume icon), `.pkg` (non-relocatable), `.zip` (`ditto`), Universal `lipo`, `codesign` + `notarytool` + `stapler` | Direct `.app` bundle self-update (`.dmg`/`.pkg`/`.zip` in `/Applications` or `~/Applications`) via `renamex_np(RENAME_SWAP)` + admin fallback + quarantine clear + 1-step rollback; also per-user `-setup` | `1.1 MB` (`.tar.gz`, macOS 13.3+, static `curl[mbedtls]`) | **Natively tested on Apple Silicon** (`12/12` CTest, live GitHub delta `.app` upgrade, `codesign --verify`, `hdiutil`, `lipo`, Dart + Flutter tests) |
+| **Windows x64** | `.distpkg`, `.distdelta`, `-setup.exe` (GUI + icon/VERSIONINFO), `.zip`, `signtool` | Per-user `%LOCALAPPDATA%\Programs\<id>`, detached `distributor-updater.exe`, WinHTTP Range resume, Start Menu/Desktop/ARP integration, clean self-uninstall | `775 KB` (`.zip`, static `/MT` CRT) | **Natively tested on Windows 11 x64** (`14/14` CTest, `dumpbin` 45/45 ABI audit, WinHTTP progress benchmark, Dart `14/14` + Flutter `21/21`) |
+| **Windows ARM64** | Same as Windows x64 | Same as Windows x64 | `701 KB` (`.zip`, static `/MT` CRT) | **Cross-compiled on Windows x64** (`2/2` cross CTest + `AA64` PE/ABI audit on all 5 binaries; native ARM64 hardware runtime pending) |
+| **macOS ARM64** | `.distpkg`, `.distdelta`, `.dmg` (`540×320` HFS+ drag-and-drop + volume icon), `.pkg` (non-relocatable), `.zip` (`ditto`), Universal `lipo`, `codesign` + `notarytool` + `stapler` | Direct `.app` bundle self-update (`.dmg`/`.pkg`/`.zip` in `/Applications` or `~/Applications`) via `renamex_np(RENAME_SWAP)` + admin fallback + quarantine clear + 1-step rollback; also per-user `-setup` | `1.1 MB` (`.tar.gz`, macOS 13.3+, static `curl[mbedtls]`) | **Natively tested on Apple Silicon** (`13/13` CTest, 45/45 ABI symbols, progress benchmark, live GitHub delta `.app` upgrade, Dart `14/14` + Flutter `21/21`) |
 | **macOS x64** | Same as macOS ARM64 + Universal Binary slices | Same as macOS ARM64 | `1.2 MB` (`.tar.gz`, macOS 13.3+) | **`x86_64` Mach-O slice & Universal packaging verified on macOS ARM64** (native Intel runtime requires macOS x64 host) |
-| **Linux x64** | `.distpkg`, `.distdelta`, `-setup` (GUI `zenity`/`kdialog`), `.deb`, `.rpm` v4, `.tar.zst`, `SquashFS 4.0`, `AppImage` | Per-user `-setup` (zero `sudo`), portable `.tar.zst` dirs, and Distributor-built `.deb`/`.rpm` (`/opt/<id>` via `pkexec` elevation, always relaunching as normal user) with atomic swap & rollback | `1.8 MB` (`.tar.gz`, static `libstdc++` + `curl[mbedtls]`) | **Natively tested on Linux x64** (`13/13` CTest, live GitHub delta upgrade, `dpkg-deb`/`unsquashfs`/`nm`/`readelf` audits, Dart + Flutter `10/10`) |
-| **Linux ARM64** | Same as Linux x64 | Same as Linux x64 | `1.6 MB` (`.tar.gz`, only `libc`/`libm`/`ld-linux`) | **Cross-compiled + QEMU E2E tested on Linux x64** (`aarch64` ABI audit + QEMU E2E; native ARM64 hardware pending) |
+| **Linux x64** | `.distpkg`, `.distdelta`, `-setup` (GUI `zenity`/`kdialog`), `.deb`, `.rpm` v4, `.tar.zst`, `SquashFS 4.0`, `AppImage` | Per-user `-setup` (zero `sudo`), portable `.tar.zst` dirs, and Distributor-built `.deb`/`.rpm` (`/opt/<id>` via `pkexec` elevation, always relaunching as normal user) with atomic swap & rollback | `1.8 MB` (`.tar.gz`, static `libstdc++` + `curl[mbedtls]`) | **Natively tested on Linux x64** (`14/14` CTest, 45/45 ABI audit, progress benchmark, live GitHub delta upgrade, Dart `14/14` + Flutter `21/21`) |
+| **Linux ARM64** | Same as Linux x64 | Same as Linux x64 | `1.6 MB` (`.tar.gz`, only `libc`/`libm`/`ld-linux`) | **Cross-compiled + QEMU verified on Linux x64** (`4/4` QEMU CTest incl. `distributor.progress` + `45/45` `aarch64` ABI audit; native ARM64 hardware pending) |
 | **iOS / Android / Web** | N/A (store / web managed) | Strictly check-only (`in_app_install_supported = false`, zero desktop binaries bundled, never auto-opens links) | `0 B` native assets | **Unit tested** across Linux, Windows, and macOS |
 
 ---
@@ -107,9 +107,9 @@ No packaging/update tool is best for every team. The table below compares Distri
 
 | Criterion | Distributor | Velopack | Sparkle / WinSparkle | OS Package Managers / App Stores |
 | --- | --- | --- | --- | --- |
-| **Core stack & ABI** | Native C++26 core, single 41-symbol ISO C11 ABI (`libdistributor`) | C# / .NET CLI + Rust/C# client runtimes | Obj-C/Swift (macOS) + C++/Win32 (Windows); separate projects | OS-managed (APT/DNF/Homebrew/Store) |
+| **Core stack & ABI** | Native C++26 core, single 45-symbol ISO C11 ABI (`libdistributor`, ABI v1) | C# / .NET CLI + Rust/C# client runtimes | Obj-C/Swift (macOS) + C++/Win32 (Windows); separate projects | OS-managed (APT/DNF/Homebrew/Store) |
 | **Zero-dependency native packagers** | Native `.deb`, `.rpm`, `SquashFS`, `AppImage`, `-setup`, `.distpkg`, `.distdelta`; uses native Apple tools on macOS | Relies on .NET CLI / platform helpers; `.AppImage` on Linux | Archive-only (bring your own DMG/MSI/NSIS packager) | Native to OS ecosystem |
-| **Headless / custom backend API** | First-class (`evaluate_update` accepts typed params; zero UI; `auto_update = false` default) | Feed/GitHub/S3 oriented; partial custom source support | Appcast XML feed oriented; built-in UI dialogs | Managed by store/repo |
+| **Self-managed UI & custom backend API** | First-class (`evaluate_update` accepts typed params; Core-computed progress/speed/ETA/stage; zero UI lock-in; `auto_update = false` default) | Feed/GitHub/S3 oriented; partial custom source support | Appcast XML feed oriented; built-in UI dialogs | Managed by store/repo |
 | **Linux in-app self-update** | `-setup` (zero `sudo`), portable dirs, and Distributor `.deb`/`.rpm` (`/opt` via `pkexec`) | AppImage self-replacement | Not supported natively | Handled externally by OS |
 | **macOS `.app` in-app update** | `.app` atomic swap (`renamex_np`) + rollback (`.dmg`/`.pkg`/`.zip`) | `.app` update via Velopack helper | Gold-standard macOS UX & XPC privilege separation | Handled externally by App Store / Brew |
 | **Ecosystem maturity** | **New (`v1.0.4`)**, small community, battle-tested on initial production apps | Mature, active community, broad language SDKs | Decades of production hardening on macOS | Universal OS trust & discovery |
@@ -138,7 +138,7 @@ No packaging/update tool is best for every team. The table below compares Distri
 **Flutter (`pub.dev`):**
 ```yaml
 dependencies:
-  distributor_flutter: ^1.0.6
+  distributor_flutter: ^1.0.7
 ```
 Desktop builds automatically download the SHA-256-pinned `libdistributor` binary for the target OS/arch via Dart Native Assets (`hook/build.dart`) and cache it locally for offline reuse; iOS, Android, and Web bundle zero native binaries. Flutter projects also get the built-in Dart CLI directly with zero separate install:
 
@@ -153,7 +153,7 @@ dart run distributor_flutter:distributor package --input ./build/linux/x64/relea
 See [integrations/flutter/README.md](integrations/flutter/README.md) and [docs/flutter-integration.md](docs/flutter-integration.md).
 
 **C / C++17+ / Qt (CMake):**
-Download and extract the matching `distributor-sdk-1.0.6-<os>-<arch>.{tar.gz,zip}` (and optional `distributor-cli-1.0.6-<os>-<arch>.{tar.gz,zip}`) archive from [GitHub Releases](https://github.com/vantu03/distributor/releases/latest) (verified against `SHA256SUMS.txt`), then point `CMAKE_PREFIX_PATH` at it:
+Download and extract the matching `distributor-sdk-1.0.7-<os>-<arch>.{tar.gz,zip}` (and optional `distributor-cli-1.0.7-<os>-<arch>.{tar.gz,zip}`) archive from [GitHub Releases](https://github.com/vantu03/distributor/releases/latest) (verified against `SHA256SUMS.txt`), then point `CMAKE_PREFIX_PATH` at it:
 
 ```cmake
 find_package(Distributor CONFIG REQUIRED)
@@ -235,10 +235,10 @@ Cross-compilation presets are included for `linux-arm64-release`, `windows-x64-r
 
 ---
 
-## Measured Footprint & Performance (Linux x64 Release)
+## Measured Footprint & Performance (Linux, macOS & Windows)
 
-- **Stripped self-contained binaries (`v1.0.4`, zero non-glibc runtime deps):** `distributor` CLI `4.3 MB`, `libdistributor.so.1.0.4` `3.9 MB`, `distributor-updater` `2.3 MB`, `distributor-launcher` `1.4 MB`, `distributor-cli-shim` `1.1 MB`.
-- **32 MiB mixed app tree (`distributor_benchmark`):** `.distpkg` pack at `100.1 MiB/s`, Ed25519 verify + extract at `188.9 MiB/s`, 4 KiB binary patch delta size `5.31 KiB` (`0.03%` of full package), delta verify + apply at `191.7 MiB/s`. See [docs/benchmarks.md](docs/benchmarks.md).
+- **Progress engine throttling & speed accuracy (`distributor_benchmark`):** Monotonic ~100 ms throttling cuts synthetic callbacks by **`99.90%`** (`100,000 → 101`, `9–42 ns/chunk`) and real loopback HTTP callbacks by **`89%–95%`** while maintaining **`0.1%–2.9%`** wire-speed accuracy on both fresh and 50% Range-resumed transfers across Linux (`libcurl`), macOS (`libcurl`), and Windows (`WinHTTP`).
+- **32 MiB mixed app tree (`distributor_benchmark`):** `.distpkg` pack up to `111.4 MiB/s`, Ed25519 verify + extract up to `188.9 MiB/s`, 4 KiB binary patch delta size `5.31 KiB` (`0.03%` of full package), delta verify + apply up to `191.7 MiB/s`. See [docs/benchmarks.md](docs/benchmarks.md).
 
 ---
 

@@ -40,6 +40,13 @@ const int DISTRIBUTOR_LOG_INFO = 2;
 const int DISTRIBUTOR_LOG_WARNING = 3;
 const int DISTRIBUTOR_LOG_ERROR = 4;
 
+const int DISTRIBUTOR_PROGRESS_STAGE_DOWNLOADING = 0;
+const int DISTRIBUTOR_PROGRESS_STAGE_VERIFYING = 1;
+const int DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA = 2;
+const int DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL = 3;
+const int DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING = 4;
+const int DISTRIBUTOR_PROGRESS_STAGE_COMPLETED = 5;
+
 const int DISTRIBUTOR_CAP_HTTPS = 1 << 0;
 const int DISTRIBUTOR_CAP_SELF_UPDATE = 1 << 1;
 const int DISTRIBUTOR_CAP_ROLLBACK = 1 << 2;
@@ -47,6 +54,29 @@ const int DISTRIBUTOR_CAP_DELTA = 1 << 3;
 
 final class distributor_context extends ffi.Opaque {}
 final class distributor_operation extends ffi.Opaque {}
+
+final class distributor_progress_info extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+  @ffi.Int32()
+  external int stage;
+  @ffi.Int32()
+  external int using_delta;
+  @ffi.Uint32()
+  external int reserved;
+  @ffi.Uint64()
+  external int received_bytes;
+  @ffi.Uint64()
+  external int total_bytes;
+  @ffi.Uint64()
+  external int resumed_bytes;
+  @ffi.Uint64()
+  external int elapsed_ms;
+  @ffi.Double()
+  external double bytes_per_second;
+  @ffi.Double()
+  external double remaining_seconds;
+}
 
 typedef distributor_log_fn_native = ffi.Void Function(
   ffi.Pointer<ffi.Void> user_data,
@@ -57,6 +87,10 @@ typedef distributor_progress_fn_native = ffi.Void Function(
   ffi.Pointer<ffi.Void> user_data,
   ffi.Uint64 done,
   ffi.Uint64 total,
+);
+typedef distributor_progress_ex_fn_native = ffi.Void Function(
+  ffi.Pointer<ffi.Void> user_data,
+  ffi.Pointer<distributor_progress_info> progress,
 );
 typedef distributor_complete_fn_native = ffi.Void Function(
   ffi.Pointer<ffi.Void> user_data,
@@ -319,6 +353,23 @@ external int distributor_download(
   ffi.Pointer<ffi.Void> user_data,
 );
 
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_progress_info>)>()
+external void distributor_progress_info_init(
+  ffi.Pointer<distributor_progress_info> info,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<ffi.NativeFunction<distributor_progress_ex_fn_native>>,
+      ffi.Pointer<ffi.Void>,
+    )>()
+external int distributor_download_ex(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<ffi.NativeFunction<distributor_progress_ex_fn_native>> progress,
+  ffi.Pointer<ffi.Void> user_data,
+);
+
 @ffi.Native<
     ffi.Int32 Function(
       ffi.Pointer<distributor_context>,
@@ -347,6 +398,32 @@ external int distributor_download_async(
   ffi.Pointer<ffi.NativeFunction<distributor_complete_fn_native>> on_complete,
   ffi.Pointer<ffi.Void> user_data,
   ffi.Pointer<ffi.Pointer<distributor_operation>> out_operation,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<ffi.NativeFunction<distributor_progress_ex_fn_native>>,
+      ffi.Pointer<ffi.NativeFunction<distributor_complete_fn_native>>,
+      ffi.Pointer<ffi.Void>,
+      ffi.Pointer<ffi.Pointer<distributor_operation>>,
+    )>()
+external int distributor_download_async_ex(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<ffi.NativeFunction<distributor_progress_ex_fn_native>> progress,
+  ffi.Pointer<ffi.NativeFunction<distributor_complete_fn_native>> on_complete,
+  ffi.Pointer<ffi.Void> user_data,
+  ffi.Pointer<ffi.Pointer<distributor_operation>> out_operation,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_operation>,
+      ffi.Pointer<distributor_progress_info>,
+    )>()
+external int distributor_operation_pop_progress(
+  ffi.Pointer<distributor_operation> operation,
+  ffi.Pointer<distributor_progress_info> out_info,
 );
 
 @ffi.Native<ffi.Void Function(ffi.Pointer<distributor_operation>)>()

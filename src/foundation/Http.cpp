@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <chrono>
 #include <format>
 #include <thread>
 
@@ -125,7 +127,7 @@ Result<std::string> fetch_file(const Request& r, std::size_t max_bytes) {
 }
 
 Result<> download_file(const Request& r, const std::filesystem::path& dest, std::uint64_t expected,
-                       const ProgressFn& progress, const CancelToken& cancel) {
+                       const TransferProgressFn& progress, const CancelToken& cancel) {
     DIST_ASSIGN(const auto src_path, file_url_to_path(r.url));
     DIST_ASSIGN(fs::File in, fs::File::open(src_path, fs::File::Mode::read));
     DIST_ASSIGN(const std::uint64_t total, in.size());
@@ -138,6 +140,12 @@ Result<> download_file(const Request& r, const std::filesystem::path& dest, std:
         DIST_TRY(out.truncate(0));
         offset = 0;
     }
+    if (progress) {
+        progress(TransferEvent{offset, total, offset, 0, true, offset == total});
+    }
+    if (offset == total) {
+        return out.close();
+    }
     DIST_TRY(in.seek(offset));
     DIST_TRY(out.seek(offset));
     std::vector<std::byte> buffer(1u << 20);
@@ -148,10 +156,12 @@ Result<> download_file(const Request& r, const std::filesystem::path& dest, std:
         if (n == 0) break;
         DIST_TRY(out.write_all(std::span(buffer).first(n)));
         done += n;
-        if (progress) progress(done, total);
+        if (progress) progress(TransferEvent{done, total, offset, n, false, false});
     }
     DIST_TRY(out.sync());
-    return out.close();
+    DIST_TRY(out.close());
+    if (progress) progress(TransferEvent{done, total, offset, 0, false, true});
+    return {};
 }
 
 // --- libcurl transport ------------------------------------------------------
@@ -186,11 +196,13 @@ std::string ca_bundle() {
 
 struct Transfer {
     const CancelToken* cancel = nullptr;
-    const ProgressFn* progress = nullptr;
-    std::uint64_t base = 0;     // bytes already present (resume offset)
-    std::uint64_t limit = 0;    // maximum total bytes (0 = unlimited)
-    std::uint64_t received = 0; // bytes received in this attempt
-    std::uint64_t total = 0;
+    const TransferProgressFn* progress = nullptr;
+    std::uint64_t base = 0;          // bytes already present for this HTTP attempt
+    std::uint64_t* resumed = nullptr;  // pre-existing resumed bytes (reset to 0 if server ignores Range)
+    std::uint64_t limit = 0;         // maximum total bytes (0 = unlimited)
+    std::uint64_t received = 0;      // bytes received in this attempt
+    std::uint64_t total = 0;         // declared or discovered total size (0 = unknown)
+    std::uint64_t header_range_total = 0;
     std::string* memory = nullptr;
     fs::File* file = nullptr;
     bool over_limit = false;
@@ -199,7 +211,38 @@ struct Transfer {
     CURL* handle = nullptr;
     bool status_checked = false;
     bool discard = false;
+    bool wrote_any = false;
+    std::chrono::steady_clock::time_point last_write_time{std::chrono::steady_clock::now()};
 };
+
+std::size_t on_header(char* data, std::size_t size, std::size_t nmemb, void* user) {
+    auto* t = static_cast<Transfer*>(user);
+    const std::size_t n = size * nmemb;
+    std::string_view line(data, n);
+    if (starts_with_ci(line, "http/")) {
+        // New response (e.g. after redirect): clear header state from previous hop.
+        t->header_range_total = 0;
+        return n;
+    }
+    if (starts_with_ci(line, "content-range:")) {
+        const auto slash = line.rfind('/');
+        if (slash != std::string_view::npos && slash + 1 < line.size()) {
+            std::string_view sv = line.substr(slash + 1);
+            while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+            while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) {
+                sv.remove_suffix(1);
+            }
+            if (!sv.empty() && sv != "*") {
+                std::uint64_t value = 0;
+                const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+                if (ec == std::errc{} && ptr == sv.data() + sv.size()) {
+                    t->header_range_total = value;
+                }
+            }
+        }
+    }
+    return n;
+}
 
 std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* user) {
     auto* t = static_cast<Transfer*>(user);
@@ -211,16 +254,34 @@ std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* user
         curl_easy_getinfo(t->handle, CURLINFO_RESPONSE_CODE, &status);
         if (status >= 300) {
             t->discard = true;  // error page: never written to the destination
-        } else if (status == 200 && t->base > 0 && t->file) {
-            // Server ignored Range and sent the whole body: restart at zero.
-            auto r = t->file->truncate(0);
-            if (r) r = t->file->seek(0);
-            if (!r) {
-                t->write_error = r.error();
-                t->write_failed = true;
-                return 0;
+        } else {
+            bool range_ignored_reset = false;
+            if (status == 200 && t->base > 0 && t->file) {
+                // Server ignored Range and sent the whole body: restart at zero.
+                auto r = t->file->truncate(0);
+                if (r) r = t->file->seek(0);
+                if (!r) {
+                    t->write_error = r.error();
+                    t->write_failed = true;
+                    return 0;
+                }
+                t->base = 0;
+                if (t->resumed) *t->resumed = 0;
+                range_ignored_reset = true;
             }
-            t->base = 0;
+            if (t->total == 0) {
+                if (status == 206 && t->header_range_total > 0) {
+                    t->total = t->header_range_total;
+                } else {
+                    curl_off_t cl = -1;
+                    if (curl_easy_getinfo(t->handle, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &cl) == CURLE_OK && cl >= 0) {
+                        t->total = t->base + static_cast<std::uint64_t>(cl);
+                    }
+                }
+            }
+            if (range_ignored_reset && t->progress && *t->progress) {
+                (*t->progress)(TransferEvent{0, t->total, 0, 0, true, false});
+            }
         }
     }
     if (t->discard) {
@@ -246,14 +307,32 @@ std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* user
         }
     }
     t->received += n;
-    if (t->progress && *t->progress) (*t->progress)(t->base + t->received, t->total);
+    t->wrote_any = true;
+    t->last_write_time = std::chrono::steady_clock::now();
+    if (t->progress && *t->progress) {
+        const std::uint64_t resumed_val = t->resumed ? *t->resumed : 0;
+        (*t->progress)(TransferEvent{t->base + t->received, t->total, resumed_val, n, false, false});
+    }
     return n;
 }
 
 int on_progress(void* user, curl_off_t dltotal, curl_off_t, curl_off_t, curl_off_t) {
     auto* t = static_cast<Transfer*>(user);
-    if (dltotal > 0 && t->total == 0) t->total = t->base + static_cast<std::uint64_t>(dltotal);
-    return t->cancel->cancelled() ? 1 : 0;
+    if (t->cancel->cancelled()) return 1;
+    if (t->status_checked && !t->discard) {
+        if (dltotal > 0 && t->total == 0) {
+            t->total = t->base + static_cast<std::uint64_t>(dltotal);
+        }
+        if (t->wrote_any && t->progress && *t->progress) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= t->last_write_time &&
+                (now - t->last_write_time) >= std::chrono::milliseconds(1000)) {
+                const std::uint64_t resumed_val = t->resumed ? *t->resumed : 0;
+                (*t->progress)(TransferEvent{t->base + t->received, t->total, resumed_val, 0, false, false});
+            }
+        }
+    }
+    return 0;
 }
 
 using CurlPtr = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
@@ -272,6 +351,14 @@ Result<long> perform(const Request& r, Transfer& t, std::uint64_t resume_from) {
         }
         headers.reset(curl_slist_append(headers.release(), (k + ": " + v).c_str()));
     }
+    if (resume_from > 0) {
+        // Use an explicit Range header (matching WinHTTP) instead of
+        // CURLOPT_RESUME_FROM_LARGE so a server that ignores Range and replies
+        // 200 OK streams seamlessly into on_write() where we truncate & restart
+        // from byte 0 in a single request rather than aborting with CURLE_RANGE_ERROR.
+        const std::string range_hdr = std::format("Range: bytes={}-", resume_from);
+        headers.reset(curl_slist_append(headers.release(), range_hdr.c_str()));
+    }
     char errbuf[CURL_ERROR_SIZE] = {};
     curl_easy_setopt(h, CURLOPT_URL, r.url.c_str());
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
@@ -289,12 +376,13 @@ Result<long> perform(const Request& r, Transfer& t, std::uint64_t resume_from) {
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(h, CURLOPT_FAILONERROR, 0L);
     if (headers) curl_easy_setopt(h, CURLOPT_HTTPHEADER, headers.get());
+    curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, &on_header);
+    curl_easy_setopt(h, CURLOPT_HEADERDATA, &t);
     curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, &on_write);
     curl_easy_setopt(h, CURLOPT_WRITEDATA, &t);
     curl_easy_setopt(h, CURLOPT_NOPROGRESS, 0L);
     curl_easy_setopt(h, CURLOPT_XFERINFOFUNCTION, &on_progress);
     curl_easy_setopt(h, CURLOPT_XFERINFODATA, &t);
-    if (resume_from > 0) curl_easy_setopt(h, CURLOPT_RESUME_FROM_LARGE, static_cast<curl_off_t>(resume_from));
 
     const CURLcode rc = curl_easy_perform(h);
     long status = 0;
@@ -325,23 +413,29 @@ Result<std::string> fetch_http(const Request& r, std::size_t max_bytes, const Ca
 }
 
 Result<> download_http(const Request& r, const std::filesystem::path& dest, std::uint64_t expected,
-                       const ProgressFn& progress, const CancelToken& cancel) {
+                       std::uint64_t& effective_resumed, const TransferProgressFn& progress,
+                       const CancelToken& cancel) {
     DIST_ASSIGN(fs::File out, fs::File::open(dest, fs::File::Mode::read_write));
     DIST_ASSIGN(std::uint64_t offset, out.size());
     if (expected != 0 && offset > expected) {
         DIST_TRY(out.truncate(0));
         offset = 0;
+        effective_resumed = 0;
     }
     if (expected != 0 && offset == expected) {
-        if (progress) progress(offset, expected);
-        return {};
+        if (progress) progress(TransferEvent{offset, expected, effective_resumed, 0, true, true});
+        return out.close();
     }
     for (int restart = 0; restart < 2; ++restart) {
         DIST_TRY(out.seek(offset));
+        if (progress) {
+            progress(TransferEvent{offset, expected, effective_resumed, 0, true, false});
+        }
         Transfer t;
         t.cancel = &cancel;
         t.progress = &progress;
         t.base = offset;
+        t.resumed = &effective_resumed;
         t.limit = expected;
         t.total = expected;
         t.file = &out;
@@ -352,11 +446,21 @@ Result<> download_http(const Request& r, const std::filesystem::path& dest, std:
         }
         if (*status == 206 || *status == 200) {
             DIST_TRY(out.sync());
-            return out.close();
+            const std::uint64_t final_received = t.base + t.received;
+            if (expected != 0 && final_received < expected) {
+                return fail(Errc::network,
+                            std::format("short download: {} of {} bytes for {}", final_received, expected, r.url));
+            }
+            DIST_TRY(out.close());
+            if (progress) {
+                progress(TransferEvent{final_received, t.total, effective_resumed, 0, false, true});
+            }
+            return {};
         }
         if (*status == 416) {
             DIST_TRY(out.truncate(0));
             offset = 0;
+            effective_resumed = 0;
             continue;
         }
         return fail(Errc::http_status, std::format("HTTP {} for {}", *status, r.url), *status);
@@ -413,9 +517,10 @@ std::string resolve_url(std::string_view base, std::string_view reference) {
 
 #if defined(_WIN32)
 namespace detail {
-Result<long> winhttp_stream(const Request& r, std::uint64_t resume_from, std::uint64_t limit,
-                            const std::function<Result<>(std::span<const std::byte>, long status)>& on_chunk,
-                            const CancelToken& cancel);
+Result<long> winhttp_stream(
+    const Request& r, std::uint64_t resume_from, std::uint64_t limit,
+    const std::function<Result<>(std::span<const std::byte>, long status, std::uint64_t response_total)>& on_chunk,
+    const CancelToken& cancel);
 }  // namespace detail
 #endif
 
@@ -438,8 +543,10 @@ Result<std::string> fetch(const Request& request, std::size_t max_bytes, const C
         std::string body;
         DIST_ASSIGN(const long status, detail::winhttp_stream(
                                            request, 0, max_bytes,
-                                           [&](std::span<const std::byte> data, long st) -> Result<> {
-                                               if (st == 200) body.append(reinterpret_cast<const char*>(data.data()), data.size());
+                                           [&](std::span<const std::byte> data, long st, std::uint64_t) -> Result<> {
+                                               if (st == 200 && !data.empty()) {
+                                                   body.append(reinterpret_cast<const char*>(data.data()), data.size());
+                                               }
                                                return {};
                                            },
                                            cancel));
@@ -454,14 +561,21 @@ Result<std::string> fetch(const Request& request, std::size_t max_bytes, const C
 }
 
 Result<> download(const Request& request, const std::filesystem::path& destination, std::uint64_t expected_size,
-                  const ProgressFn& progress, const CancelToken& cancel, const RetryPolicy& retry) {
+                  const TransferProgressFn& progress, const CancelToken& cancel, const RetryPolicy& retry) {
     DIST_TRY(check_scheme(request));
     if (starts_with_ci(request.url, "file://")) {
         return download_file(request, destination, expected_size, progress, cancel);
     }
+    std::error_code ec;
+    std::uint64_t effective_resumed =
+        std::filesystem::is_regular_file(destination, ec) ? std::filesystem::file_size(destination, ec) : 0;
+    if (ec || (expected_size != 0 && effective_resumed > expected_size)) {
+        effective_resumed = 0;
+    }
 #if defined(DISTRIBUTOR_HAS_CURL)
-    return with_retry(retry, cancel,
-                      [&] { return download_http(request, destination, expected_size, progress, cancel); });
+    return with_retry(retry, cancel, [&] {
+        return download_http(request, destination, expected_size, effective_resumed, progress, cancel);
+    });
 #elif defined(_WIN32)
     return with_retry(retry, cancel, [&]() -> Result<> {
         DIST_ASSIGN(fs::File out, fs::File::open(destination, fs::File::Mode::read_write));
@@ -469,28 +583,47 @@ Result<> download(const Request& request, const std::filesystem::path& destinati
         if (expected_size != 0 && offset > expected_size) {
             DIST_TRY(out.truncate(0));
             offset = 0;
+            effective_resumed = 0;
         }
         if (expected_size != 0 && offset == expected_size) {
-            if (progress) progress(offset, expected_size);
-            return {};
+            if (progress) progress(TransferEvent{offset, expected_size, effective_resumed, 0, true, true});
+            return out.close();
         }
         for (int restart = 0; restart < 2; ++restart) {
             DIST_TRY(out.seek(offset));
+            if (progress) {
+                progress(TransferEvent{offset, expected_size, effective_resumed, 0, true, false});
+            }
             bool reset = false;
             std::uint64_t done = offset;
+            std::uint64_t known_total = expected_size;
             auto status = detail::winhttp_stream(
                 request, offset, expected_size,
-                [&](std::span<const std::byte> data, long st) -> Result<> {
+                [&](std::span<const std::byte> data, long st, std::uint64_t response_total) -> Result<> {
+                    if (st != 200 && st != 206) return {};
+                    bool range_ignored_reset = false;
                     if (st == 200 && offset > 0 && !reset) {
                         DIST_TRY(out.truncate(0));
                         DIST_TRY(out.seek(0));
                         done = 0;
+                        effective_resumed = 0;
                         reset = true;
+                        range_ignored_reset = true;
                     }
-                    if (st != 200 && st != 206) return {};
+                    if (known_total == 0 && response_total > 0) {
+                        known_total = response_total;
+                    }
+                    if (data.empty()) {
+                        if (progress && (range_ignored_reset || known_total > 0)) {
+                            progress(TransferEvent{done, known_total, effective_resumed, 0, range_ignored_reset, false});
+                        }
+                        return {};
+                    }
                     DIST_TRY(out.write_all(data));
                     done += data.size();
-                    if (progress) progress(done, expected_size);
+                    if (progress) {
+                        progress(TransferEvent{done, known_total, effective_resumed, data.size(), false, false});
+                    }
                     return {};
                 },
                 cancel);
@@ -504,11 +637,16 @@ Result<> download(const Request& request, const std::filesystem::path& destinati
                     return fail(Errc::network,
                                 std::format("short download: {} of {} bytes for {}", done, expected_size, request.url));
                 }
-                return out.close();
+                DIST_TRY(out.close());
+                if (progress) {
+                    progress(TransferEvent{done, known_total, effective_resumed, 0, false, true});
+                }
+                return {};
             }
             if (*status == 416) {
                 DIST_TRY(out.truncate(0));
                 offset = 0;
+                effective_resumed = 0;
                 continue;
             }
             DIST_TRY(out.sync());
@@ -518,6 +656,8 @@ Result<> download(const Request& request, const std::filesystem::path& destinati
     });
 #else
     (void)retry;
+    (void)cancel;
+    (void)progress;
     return fail(Errc::unsupported, "this build has no HTTP transport for " + std::string(platform::current_os()));
 #endif
 }

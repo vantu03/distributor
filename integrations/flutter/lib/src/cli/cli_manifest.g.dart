@@ -7,79 +7,79 @@
 
 const String kEmbeddedDistributorCliManifestJson = r'''
 {
-  "version": "1.0.6",
-  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.6",
+  "version": "1.0.7",
+  "releaseBaseUrl": "https://github.com/vantu03/distributor/releases/download/v1.0.7",
   "targets": {
     "linux-x64": {
-      "archive": "distributor-cli-1.0.6-linux-x64.tar.gz",
+      "archive": "distributor-cli-1.0.7-linux-x64.tar.gz",
       "executableRelativePath": "bin/distributor",
-      "archiveSize": 4077594,
-      "archiveSha256": "935f8ac6fdbdf0f58314eb638299aec3bb952dc4023bca586c6cf7e963bb8029",
+      "archiveSize": 4078805,
+      "archiveSha256": "1303fc92f6c227b3882ca7d4224cd599527d03e90b9d6d9c83a05e01412e36c2",
       "filesSha256": {
-        "bin/distributor": "7f044efde6fb1a17f94a1f7b32697c088c2f781efabd6bf0a2ad4a8bd1224844",
+        "bin/distributor": "628e80ca2ac36122be6ecd2154c82cbc95413541a6137041ec7226ca1207c187",
         "bin/distributor-cli-shim": "ebb59f2038d1607db57bb3bc73f3233b7d46edd7122c834bdddbdadf206bca0d",
         "bin/distributor-launcher": "a100f28d26372b86dc9f33cfef9293cb80279f677b7b4b24bd7cd755abf2aea2",
-        "bin/distributor-updater": "38746a1bb9c8b97cddaa131bd32bee991c42986d3de0037095c171cd8f816285"
+        "bin/distributor-updater": "be725a57a4cfb7e072c9651a9375c38e81ab94b8b8425d7c2ffeb0cb99f5d5b9"
       }
     },
     "linux-arm64": {
-      "archive": "distributor-cli-1.0.6-linux-arm64.tar.gz",
+      "archive": "distributor-cli-1.0.7-linux-arm64.tar.gz",
       "executableRelativePath": "bin/distributor",
-      "archiveSize": 3640488,
-      "archiveSha256": "3bca6e5931adf2bcfc08924a64b2c9bc2dc2bb600d1ce660d53d794b50881f55",
+      "archiveSize": 3643546,
+      "archiveSha256": "17d01590499790faf9d2ee9ebbd7390bcf33bef6becec4047acdc03d5d58c77a",
       "filesSha256": {
-        "bin/distributor": "24b8975f95793be9b376e9aa684f87d3831ee07bcd575b039c6a82764e9a389f",
+        "bin/distributor": "624155dbb4872e48bcf8382ea82449ffbc5155f0b9044ff6d45e57a5647d26f9",
         "bin/distributor-cli-shim": "b1c60f18b24609fe6f020bee018bc2247d0ff55507b527aeb812fe9ec0c45cc0",
         "bin/distributor-launcher": "de63be844e84fe496afb8727cd9594dd21416e5ca7cefc8bdf0ed34dfa39ada4",
-        "bin/distributor-updater": "84b16b928713664bc9964b7a0f94fab393011ae70a2f6131c0bb8dd84f1f860e"
+        "bin/distributor-updater": "3d68494ac08abab61f2d1f47f507a279571fcf9db3c120f533f6381175ce7a22"
       }
     },
     "macos-arm64": {
-      "archive": "distributor-cli-1.0.6-macos-arm64.tar.gz",
+      "archive": "distributor-cli-1.0.7-macos-arm64.tar.gz",
       "executableRelativePath": "bin/distributor",
-      "archiveSize": 1719513,
-      "archiveSha256": "abea313277ac8e857023408848e8a6a32cbecec74d93ace1ee836fe825d89e40",
+      "archiveSize": 1720106,
+      "archiveSha256": "78cc0bcf03374aa41c96ecbb669c0bf30802c6af79de746e48ee69831ef2505e",
       "filesSha256": {
-        "bin/distributor": "a3290edb37dcf267c993cdbb4cdb99904233253f2d1445405b1875b8008e645d",
-        "bin/distributor-cli-shim": "2564da4a83f5161f2ab859a75dbdbe7da3868f9fdad6a91e293793e9a5954fb9",
-        "bin/distributor-launcher": "9f381fa2982ccceaf0f3beafcd189cb1397751c06727c9a2274a634175dab5d5",
-        "bin/distributor-updater": "5f4f7ff2d715ce6370442b37cf6c0350497376abc7ce7f943fb99bced8bfd65e"
+        "bin/distributor": "f0d093c1ad7ae3003b308088cc4a6f8de90dd26abc8974ed51cb8ed510e99340",
+        "bin/distributor-cli-shim": "f3e550d39b5144eac3973ff365cf8fe61cb40306bcdfe0485cc1ee67f468c7bf",
+        "bin/distributor-launcher": "ec278493c86c20f520f74ce753ca01e537a59603415d98aaa1b92e883e322504",
+        "bin/distributor-updater": "9d708e23b16e8ea5f2f50674072b3abdfe79c4d6f5b3aa7962fd360932bc1e5b"
       }
     },
     "macos-x64": {
-      "archive": "distributor-cli-1.0.6-macos-x64.tar.gz",
+      "archive": "distributor-cli-1.0.7-macos-x64.tar.gz",
       "executableRelativePath": "bin/distributor",
-      "archiveSize": 2126631,
-      "archiveSha256": "11ecb89df69c935dd59bdb60686bc1932075ff3641a4cf4b64879fa16f5abb71",
+      "archiveSize": 2127349,
+      "archiveSha256": "a3724c66f83127d94efa343ad81b85898f45ca9e6b4c79adc542c3fb00c56f21",
       "filesSha256": {
-        "bin/distributor": "890b9eeb709424d962e0498108177901d28839669a575bcd7dbcca81425147ec",
-        "bin/distributor-cli-shim": "2adab0374f5dd2fef62b998a539fe911600991e565a93cad652eefaafcebf218",
-        "bin/distributor-launcher": "0597eb130e647dc2d61d93085c7e8ff6b8a9cb41bfec8eecbd609a73f35500aa",
-        "bin/distributor-updater": "4858769f56dd553e073aec4e8fa6203875276b38ac12b8e0480c4ca2ce328e5f"
+        "bin/distributor": "c362c0497564b9a0f310b3a878a3a88d7d22dd141a1b3265d0b7c0d5200c2fc6",
+        "bin/distributor-cli-shim": "27011d4f6770df9ba13cfd00679cbcf7f0ecee1b6ab617f54755a05ff587cf4e",
+        "bin/distributor-launcher": "aee929832b5e719c750c8c62b02dc7d601c1f3a81cd834635de6a7fef9ada881",
+        "bin/distributor-updater": "04374ce9c4fa97b0cd0732d91f246539a2edb723a62524c8f8bed18679575a36"
       }
     },
     "windows-x64": {
-      "archive": "distributor-cli-1.0.6-windows-x64.zip",
+      "archive": "distributor-cli-1.0.7-windows-x64.zip",
       "executableRelativePath": "bin/distributor.exe",
-      "archiveSize": 2855186,
-      "archiveSha256": "aebb47d89e0ccedd5d77219533e34c083a6529517512e5699090304a0e0ab57c",
+      "archiveSize": 2856670,
+      "archiveSha256": "0288fea04a56ec01cc8208d4e4d5d275bc455f8076a0a581c58b00fa9a2e4be3",
       "filesSha256": {
-        "bin/distributor-cli-shim.exe": "79c81d4f6e2602647f55da9d7ec6c800de3e0c01aa05b6f2482b4da0e82407be",
-        "bin/distributor-launcher.exe": "0c8093d109340b90b384f7c07afb58ef4e60cdf19e7e32bfb61e5a6ca0ce140d",
-        "bin/distributor-updater.exe": "eaa7a955aab1f05b2bd54d25049fc2cdb8170ab4ca8fb7731ad1ad9f7ce85b99",
-        "bin/distributor.exe": "428a879bd10f096c4f989471512903237c829a34fefa519d6d07fbc09d8ac37c"
+        "bin/distributor-cli-shim.exe": "af14626a85fed22471dfa6188c35bfa1ccfaee34f7264d54e679f343a8c05599",
+        "bin/distributor-launcher.exe": "75ef1daeeb658fd0f47fe13870bec1df9a8c7909bd547f78a6a7a787527f4899",
+        "bin/distributor-updater.exe": "9fa3731426cc25880c8b53561b39fd14fd1b464f971d0711e5b9c990846d372f",
+        "bin/distributor.exe": "e8222e4e4b143401d9ef431970e6551b8e3cc05ef996ee085237237e1f51a2f3"
       }
     },
     "windows-arm64": {
-      "archive": "distributor-cli-1.0.6-windows-arm64.zip",
+      "archive": "distributor-cli-1.0.7-windows-arm64.zip",
       "executableRelativePath": "bin/distributor.exe",
-      "archiveSize": 2590963,
-      "archiveSha256": "e7cfeadd0afbfabe12ebdb0b040410fa672355c8ad4214e7e6b6308e9b40a980",
+      "archiveSize": 2592090,
+      "archiveSha256": "85c076d5382b5a8176df7806d5075a95f4b8c3fe6257a2493f798309fb70369a",
       "filesSha256": {
-        "bin/distributor-cli-shim.exe": "11aa0368196102f5ab0d2aa1bacedf44d0916217bf5cef78c26d2d89cbb744f2",
-        "bin/distributor-launcher.exe": "9b132fc6f732a37462073031ea4d830da081cadf55410924a425ccd30de4e0dc",
-        "bin/distributor-updater.exe": "d1999baea63527caebe7dfa64f6f7eb9a2910f0de7fdb07789ad859516cbb8e5",
-        "bin/distributor.exe": "2eba8ed63acd017541ad5f305bb6397e87badf44cfd0b854652de71ed37d8bc7"
+        "bin/distributor-cli-shim.exe": "3306d304c3e43ff5a5199ef427b21963c871beb445f1da66b9b30bd5fae9aa2e",
+        "bin/distributor-launcher.exe": "ad8e9f3c840b68c7eeeb6ad2d3cee098d3efe66d6f9eddf2eb9f5201e16f2ef1",
+        "bin/distributor-updater.exe": "07cb08b530fd18f2c266d48f028237d07e8d2080758ee00f2c8bb290c62ab8e5",
+        "bin/distributor.exe": "e984e2eaa7874ce1087fe6c1af4eb69f506729857d7959e0d809338104b07914"
       }
     }
   }

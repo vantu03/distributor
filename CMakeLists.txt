@@ -7,7 +7,7 @@ endif()
 
 include(cmake/DistributorVcpkg.cmake)
 
-project(Distributor VERSION 1.0.6 LANGUAGES C CXX)
+project(Distributor VERSION 1.0.7 LANGUAGES C CXX)
 
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR)
     message(FATAL_ERROR "In-source builds are disabled; use a preset (cmake --preset linux-x64-debug).")
@@ -84,6 +84,10 @@ option(DISTRIBUTOR_BUILD_BENCHMARKS "Build Distributor benchmark executable" OFF
 if(DISTRIBUTOR_BUILD_BENCHMARKS AND DISTRIBUTOR_BUILD_CLI)
     add_executable(distributor_benchmark benchmarks/DistributorBenchmark.cpp)
     target_link_libraries(distributor_benchmark PRIVATE Distributor::Core Distributor::Packagers)
+    target_include_directories(distributor_benchmark PRIVATE "${PROJECT_SOURCE_DIR}/tests")
+    if(WIN32)
+        target_link_libraries(distributor_benchmark PRIVATE ws2_32)
+    endif()
     distributor_set_warnings(distributor_benchmark)
 endif()
 

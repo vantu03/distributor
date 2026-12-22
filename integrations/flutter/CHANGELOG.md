@@ -1,3 +1,13 @@
+## 1.0.7
+
+- **Single-source-of-truth Core progress & update lifecycle (`DownloadProgress` & `DownloadStage`):**
+  - `DesktopUpdateController.progress` and `DistributorClient.downloadUpdatesStream()` now stream rich Core-computed progress directly from `libdistributor` (`receivedBytes`, `totalBytes`, `resumedBytes`, smoothed wire-only `bytesPerSecond`, `elapsed`, `remainingSeconds`, `stage`, `usingDelta`, `isIndeterminate`) with zero Dart timers and zero Dart-side speed/ETA recomputation.
+  - Distinguishes `DownloadStage.downloading`, `verifying`, `applyingDelta`, `fallingBackToFull`, `extracting`, and `completed` — `completed` is emitted **only after** SHA-256 + Ed25519 verification, delta patch or archive extraction, and atomic state commit succeed.
+  - Handles HTTP Range resume (`resumedBytes` excluded from wire speed), Range-ignore `200 OK` resets, unknown `Content-Length`, header-discovered `Content-Length` on WinHTTP and `libcurl`, automatic `.distdelta` → `.distpkg` fallback (`usingDelta: true → false`), retries, cancellation, checksum failures, and ~100 ms monotonic throttling via bounded FIFO `distributor_operation_pop_progress()`.
+- **Self-managed custom UI positioning, Cupertino example & `.webp` previews:**
+  - Updated package description for clearer self-managed custom-UI positioning, upgraded `example/lib/main.dart` to a full Cupertino custom-UI sample, and added 3 Cupertino `.webp` previews under `doc/assets/` (`screenshots:` in `pubspec.yaml`).
+- **Updated native C ABI engine (`libdistributor` v1.0.7, 45 ABI v1 symbols)** and prebuilt CLI archives across all 6 desktop targets pinned by SHA-256.
+
 ## 1.0.6
 
 - **Built-in Dart CLI (`dart run distributor_flutter:distributor`):**

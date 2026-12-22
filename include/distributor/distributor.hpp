@@ -8,6 +8,7 @@
 
 #include <distributor/distributor.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -64,6 +65,26 @@ struct UserPaths {
     std::string data_dir;
     std::string config_dir;
     std::string cache_dir;
+};
+
+enum class ProgressStage : std::int32_t {
+    downloading = DISTRIBUTOR_PROGRESS_STAGE_DOWNLOADING,
+    verifying = DISTRIBUTOR_PROGRESS_STAGE_VERIFYING,
+    applying_delta = DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA,
+    falling_back_to_full = DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL,
+    extracting = DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING,
+    completed = DISTRIBUTOR_PROGRESS_STAGE_COMPLETED,
+};
+
+struct DownloadProgress {
+    ProgressStage stage = ProgressStage::downloading;
+    bool using_delta = false;
+    std::uint64_t received_bytes = 0;
+    std::uint64_t total_bytes = 0;
+    std::uint64_t resumed_bytes = 0;
+    std::chrono::milliseconds elapsed{0};
+    double bytes_per_second = 0.0;
+    std::optional<double> remaining_seconds;
 };
 
 struct Options {
@@ -264,6 +285,28 @@ public:
             }
         };
         const auto st = distributor_download(ctx_, progress ? &Thunk::call : nullptr, progress ? &progress : nullptr);
+        return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
+    }
+
+    // Blocking download + verification + staging with full lifecycle progress
+    // (stage, using_delta, resumed_bytes, smoothed bytes_per_second, elapsed, ETA).
+    Error download_ex(std::function<void(const DownloadProgress&)> progress) {
+        struct Thunk {
+            static void call(void* user, const distributor_progress_info* raw) {
+                if (raw == nullptr) return;
+                DownloadProgress p;
+                p.stage = static_cast<ProgressStage>(raw->stage);
+                p.using_delta = raw->using_delta != 0;
+                p.received_bytes = raw->received_bytes;
+                p.total_bytes = raw->total_bytes;
+                p.resumed_bytes = raw->resumed_bytes;
+                p.elapsed = std::chrono::milliseconds(raw->elapsed_ms);
+                p.bytes_per_second = raw->bytes_per_second;
+                if (raw->remaining_seconds >= 0.0) p.remaining_seconds = raw->remaining_seconds;
+                (*static_cast<std::function<void(const DownloadProgress&)>*>(user))(p);
+            }
+        };
+        const auto st = distributor_download_ex(ctx_, progress ? &Thunk::call : nullptr, progress ? &progress : nullptr);
         return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
     }
 

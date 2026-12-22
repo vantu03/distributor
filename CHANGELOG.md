@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.7
+
+- **Single-source-of-truth Core progress & update lifecycle (`C++ Core → C ABI → C++ SDK → Dart/Flutter SDK`):**
+  - Added monotonic `ProgressTracker` (`src/core/ProgressTracker.hpp`) emitting ~100 ms throttled progress updates while always flushing start, stage transitions, `Content-Length` discovery, HTTP Range-ignore resets, stage completion, and final `completed` immediately (`-99.90%` synthetic callbacks, `-89%` to `-95%` real HTTP callbacks, `9–42 ns/chunk`, `0.1%–2.9%` wire-speed error across Linux, macOS, and Windows).
+  - Exposed rich Core-computed telemetry: `receivedBytes`, `totalBytes` (`0` when unknown), `resumedBytes` (strictly excluded from smoothed wire speed), `bytesPerSecond`, `elapsed`, `remainingSeconds` (ETA when enough wire data exists), `stage` (`downloading`, `verifying`, `applyingDelta`, `fallingBackToFull`, `extracting`, `completed`), and `usingDelta` (flips `true → false` automatically on delta fallback). `completed` is emitted strictly after verification, delta patch/extraction, and atomic state commit succeed.
+  - Fixed `Content-Length` & `Content-Range` header discovery on WinHTTP (`src/platform/windows/HttpWin.cpp`) and switched `libcurl` resume (`src/foundation/Http.cpp`) to an explicit `Range: bytes=<offset>-` header so servers ignoring `Range` (`200 OK`) reset cleanly from byte 0 consistently across Linux, macOS, and Windows.
+  - Extended C ABI v1 backwards-compatibly (45 exported symbols, zero ABI break): `DISTRIBUTOR_PROGRESS_STAGE_*`, `distributor_progress_info`, `distributor_progress_info_init`, `distributor_download_ex`, `distributor_download_async_ex`, and thread-safe bounded FIFO `distributor_operation_pop_progress` (eliminating cross-thread pointer UAF in Dart `NativeCallable.listener`).
+  - Added `ProgressStage`, `DownloadProgress`, and `Updater::download_ex` to `include/distributor/distributor.hpp`, and `DownloadStage` + rich `DownloadProgress` to `package:distributor` and `package:distributor_flutter` (zero Dart timers, zero Dart-side speed/ETA recomputation).
+- **Updated `distributor_flutter` pub.dev metadata, Cupertino custom-UI example, and `.webp` previews:**
+  - Updated `pubspec.yaml` description to highlight self-managed custom UI control, added Cupertino custom-UI example (`integrations/flutter/example/lib/main.dart`), and added 3 Cupertino `.webp` previews (`doc/assets/preview_*.webp`).
+- **Published public `v1.0.7` SDK & CLI archives:** All 6 desktop targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`) on GitHub Releases and `distributor_flutter 1.0.7` on pub.dev.
+
 ## 1.0.6
 
 - **Built-in Dart CLI for Flutter & Dart users (`dart run distributor_flutter:distributor`):**

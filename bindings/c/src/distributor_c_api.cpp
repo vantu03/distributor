@@ -73,6 +73,7 @@ struct OperationState {
     bool done = false;
     distributor_status status = DISTRIBUTOR_OK;
     std::string error_message;
+    std::deque<distributor_progress_info> progress_queue;
     std::thread thread;
     std::once_flag joined;
 
@@ -178,8 +179,45 @@ Result<core::CheckOptions> convert_check_options(const distributor_check_options
     return out;
 }
 
-distributor_status do_download(distributor_context* ctx, distributor_progress_fn progress, void* user,
-                               const CancelToken& cancel) {
+distributor_progress_info to_c_progress(const core::UpdateProgress& p) noexcept {
+    distributor_progress_info out{};
+    out.struct_size = sizeof(out);
+    out.stage = static_cast<int32_t>(p.stage);
+    out.using_delta = p.using_delta ? 1 : 0;
+    out.reserved = 0;
+    out.received_bytes = p.received_bytes;
+    out.total_bytes = p.total_bytes;
+    out.resumed_bytes = p.resumed_bytes;
+    out.elapsed_ms = p.elapsed_ms;
+    out.bytes_per_second = p.bytes_per_second;
+    out.remaining_seconds = p.remaining_seconds;
+    return out;
+}
+
+void enqueue_progress(OperationState& op, const distributor_progress_info& info) {
+    const std::scoped_lock lock(op.mutex);
+    constexpr std::size_t kMaxBufferedProgress = 64;
+    if (op.progress_queue.size() >= kMaxBufferedProgress) {
+        // Coalesce an older intermediate event in the same stage rather than
+        // dropping stage transitions or completion.
+        bool erased = false;
+        for (std::size_t i = 0; i + 1 < op.progress_queue.size(); ++i) {
+            if (op.progress_queue[i].stage == op.progress_queue[i + 1].stage &&
+                op.progress_queue[i].using_delta == op.progress_queue[i + 1].using_delta &&
+                op.progress_queue[i].stage != DISTRIBUTOR_PROGRESS_STAGE_COMPLETED) {
+                op.progress_queue.erase(op.progress_queue.begin() + static_cast<std::ptrdiff_t>(i));
+                erased = true;
+                break;
+            }
+        }
+        if (!erased) op.progress_queue.pop_front();
+    }
+    op.progress_queue.push_back(info);
+}
+
+distributor_status do_download_impl(distributor_context* ctx, OperationState* queue_state,
+                                    distributor_progress_ex_fn progress_ex, distributor_progress_fn progress_v1,
+                                    void* user, const CancelToken& cancel) {
     std::optional<core::UpdateInfo> update;
     {
         const std::scoped_lock lock(ctx->mutex);
@@ -188,8 +226,22 @@ distributor_status do_download(distributor_context* ctx, distributor_progress_fn
     if (!update || !update->available) {
         return set_error(DISTRIBUTOR_E_STATE, "no update available; call distributor_check first");
     }
-    ProgressFn fn;
-    if (progress != nullptr) fn = [progress, user](std::uint64_t d, std::uint64_t t) { progress(user, d, t); };
+    core::UpdateProgressFn fn;
+    if (queue_state != nullptr || progress_ex != nullptr || progress_v1 != nullptr) {
+        fn = [queue_state, progress_ex, progress_v1, user](const core::UpdateProgress& p) {
+            const distributor_progress_info c_info = to_c_progress(p);
+            if (queue_state != nullptr) {
+                enqueue_progress(*queue_state, c_info);
+            }
+            if (progress_ex != nullptr) {
+                progress_ex(user, &c_info);
+            }
+            if (progress_v1 != nullptr &&
+                (p.stage == core::ProgressStage::downloading || p.stage == core::ProgressStage::completed)) {
+                progress_v1(user, p.received_bytes, p.total_bytes);
+            }
+        };
+    }
     auto r = ctx->client->download(*update, fn, cancel);
     if (!r) return set_error(r.error());
     return DISTRIBUTOR_OK;
@@ -548,7 +600,26 @@ distributor_status distributor_download(distributor_context* context, distributo
         if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
         auto op = reserve(context);
         if (!op) return set_error(op.error());
-        const distributor_status st = do_download(context, progress, user_data, (*op)->cancel);
+        const distributor_status st = do_download_impl(context, nullptr, nullptr, progress, user_data, (*op)->cancel);
+        finish(*op, st);
+        return st;
+    });
+}
+
+void distributor_progress_info_init(distributor_progress_info* info) {
+    if (info == nullptr) return;
+    *info = distributor_progress_info{};
+    info->struct_size = sizeof(*info);
+    info->remaining_seconds = -1.0;
+}
+
+distributor_status distributor_download_ex(distributor_context* context, distributor_progress_ex_fn progress,
+                                           void* user_data) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
+        auto op = reserve(context);
+        if (!op) return set_error(op.error());
+        const distributor_status st = do_download_impl(context, nullptr, progress, nullptr, user_data, (*op)->cancel);
         finish(*op, st);
         return st;
     });
@@ -578,8 +649,57 @@ distributor_status distributor_download_async(distributor_context* context, dist
                                               distributor_operation** out_operation) {
     return start_async(context, on_complete, user_data, out_operation,
                        [progress, user_data](distributor_context* ctx, const CancelToken& cancel) {
-                           return do_download(ctx, progress, user_data, cancel);
+                           return do_download_impl(ctx, nullptr, nullptr, progress, user_data, cancel);
                        });
+}
+
+distributor_status distributor_download_async_ex(distributor_context* context, distributor_progress_ex_fn progress,
+                                                 distributor_complete_fn on_complete, void* user_data,
+                                                 distributor_operation** out_operation) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || out_operation == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        *out_operation = nullptr;
+        auto op = reserve(context);
+        if (!op) return set_error(op.error());
+        auto handle = std::make_unique<distributor_operation>();
+        handle->state = *op;
+        std::shared_ptr<OperationState> state = *op;
+        state->thread = std::thread([context, state, progress, on_complete, user_data]() noexcept {
+            distributor_status st = DISTRIBUTOR_OK;
+            std::string message;
+            try {
+                st = do_download_impl(context, state.get(), progress, nullptr, user_data, state->cancel);
+                if (st != DISTRIBUTOR_OK) message = t_last_error;
+            } catch (...) {
+                st = DISTRIBUTOR_E_INTERNAL;
+                message = "unknown internal error";
+            }
+            finish(state, st, message);
+            if (on_complete != nullptr) on_complete(user_data, st, st == DISTRIBUTOR_OK ? nullptr : message.c_str());
+        });
+        *out_operation = handle.release();
+        return DISTRIBUTOR_OK;
+    });
+}
+
+int32_t distributor_operation_pop_progress(distributor_operation* operation, distributor_progress_info* out_info) {
+    if (operation == nullptr || !operation->state || out_info == nullptr ||
+        out_info->struct_size < sizeof(std::uint32_t)) {
+        return 0;
+    }
+    distributor_progress_info next{};
+    {
+        const std::scoped_lock lock(operation->state->mutex);
+        if (operation->state->progress_queue.empty()) return 0;
+        next = operation->state->progress_queue.front();
+        operation->state->progress_queue.pop_front();
+    }
+    const std::uint32_t caller = out_info->struct_size;
+    std::memcpy(out_info, &next, std::min<std::size_t>(caller, sizeof(next)));
+    out_info->struct_size = caller;
+    return 1;
 }
 
 void distributor_operation_cancel(distributor_operation* operation) {

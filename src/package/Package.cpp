@@ -502,6 +502,7 @@ Result<Manifest> extract_package(const stdfs::path& package, const stdfs::path& 
     auto extracted = [&]() -> Result<> {
         std::vector<std::byte> buffer(io_buffer);
         std::uint64_t done = 0;
+        if (progress) progress(0, total);
         for (const auto& f : m.files) {
             DIST_TRY(cancel.check());
             tar::Entry e;
@@ -528,13 +529,13 @@ Result<Manifest> extract_package(const stdfs::path& package, const stdfs::path& 
                     DIST_ASSIGN(fs::File out, fs::File::open(target, fs::File::Mode::write_new, f.mode & 0111));
                     crypto::Sha256 h;
                     for (;;) {
+                        DIST_TRY(cancel.check());
                         DIST_ASSIGN(const std::size_t n, pkg->tar->read_data(buffer));
                         if (n == 0) break;
                         h.update(std::span(buffer).first(n));
                         DIST_TRY(out.write_all(std::span(buffer).first(n)));
                         done += n;
                         if (progress) progress(done, total);
-                        if ((done & ((64u << 20) - 1)) < n) DIST_TRY(cancel.check());
                     }
                     if (crypto::hex(h.finish()) != f.sha256) {
                         return fail(Errc::hash_mismatch, "content of " + f.path + " does not match the signed manifest");
@@ -546,6 +547,7 @@ Result<Manifest> extract_package(const stdfs::path& package, const stdfs::path& 
                 }
             }
         }
+        if (progress && done < total) progress(total, total);
         tar::Entry trailing;
         DIST_ASSIGN(const bool extra, pkg->tar->next(trailing));
         if (extra) return fail(Errc::corrupt, "package contains entries not listed in the manifest: " + trailing.path);

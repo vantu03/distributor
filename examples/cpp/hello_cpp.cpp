@@ -30,7 +30,14 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::printf("update %s available\n", update.version.c_str());
-    if (auto e = updater->download([](std::uint64_t d, std::uint64_t t) { std::printf("%llu/%llu\n", (unsigned long long)d, (unsigned long long)t); })) {
+    if (auto e = updater->download_ex([](const distributor::sdk::DownloadProgress& p) {
+            std::printf("stage=%d delta=%d %llu/%llu (%.2f MB/s)\n",
+                        static_cast<int>(p.stage),
+                        p.using_delta ? 1 : 0,
+                        (unsigned long long)p.received_bytes,
+                        (unsigned long long)p.total_bytes,
+                        p.bytes_per_second / (1024.0 * 1024.0));
+        })) {
         std::fprintf(stderr, "download failed: %s\n", e.message.c_str());
         return 1;
     }

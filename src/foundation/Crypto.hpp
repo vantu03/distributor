@@ -4,6 +4,7 @@
 #pragma once
 
 #include "foundation/Error.hpp"
+#include "foundation/Runtime.hpp"
 
 #include <array>
 #include <cstddef>
@@ -57,6 +58,8 @@ private:
 
 [[nodiscard]] Sha256Digest sha256(std::string_view data) noexcept;
 [[nodiscard]] Result<Sha256Digest> sha256_file(const std::filesystem::path& path);
+[[nodiscard]] Result<Sha256Digest> sha256_file(const std::filesystem::path& path, const ProgressFn& progress,
+                                               const CancelToken& cancel);
 
 // Ed25519 secret key; wiped from memory on destruction.
 class SecretKey {

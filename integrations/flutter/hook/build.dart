@@ -67,7 +67,7 @@ Future<void> main(List<String> args) async {
       return;
     }
 
-    // 3. Opt-in local build (monorepo build tree or CMake + vcpkg from source).
+    // 3. Local monorepo build or opt-in build-from-source.
     final repoRoot = Directory(p.normalize(p.join(packageRoot.path, '..', '..')));
     final forceSourceBuild = _defineBool(
       defines,
@@ -75,22 +75,31 @@ Future<void> main(List<String> args) async {
       'build_from_source',
       'DISTRIBUTOR_BUILD_FROM_SOURCE',
     );
-    final localBuild =
-        forceSourceBuild ||
-        _defineBool(defines, env, 'local_build', 'DISTRIBUTOR_LOCAL_BUILD');
-    if (localBuild) {
-      if (!forceSourceBuild && _looksLikeMonorepo(repoRoot)) {
-        for (final buildType in const ['release', 'debug']) {
-          final buildDir = Directory(
-            p.join(repoRoot.path, 'build', '$targetKey-$buildType'),
-          );
-          final lib = _findInBuildTree(buildDir, targetOS);
-          if (lib != null) {
-            _emitAsset(input, output, lib);
-            return;
-          }
+    final explicitLocalBuild = _defineOptionalBool(
+      defines,
+      env,
+      'local_build',
+      'DISTRIBUTOR_LOCAL_BUILD',
+    );
+    // Inside a Distributor source checkout, prefer an already-built native
+    // library under build/<target>-{release,debug} unless local_build is
+    // explicitly disabled (false). External pub.dev consumers never satisfy
+    // _looksLikeMonorepo() and always use DISTRIBUTOR_SDK.json by default.
+    if (!forceSourceBuild &&
+        explicitLocalBuild != false &&
+        _looksLikeMonorepo(repoRoot)) {
+      for (final buildType in const ['release', 'debug']) {
+        final buildDir = Directory(
+          p.join(repoRoot.path, 'build', '$targetKey-$buildType'),
+        );
+        final lib = _findInBuildTree(buildDir, targetOS);
+        if (lib != null) {
+          _emitAsset(input, output, lib);
+          return;
         }
       }
+    }
+    if (forceSourceBuild || explicitLocalBuild == true) {
       final lib = await _buildFromSource(
         repoRoot: repoRoot,
         sharedOut: Directory.fromUri(input.outputDirectoryShared),
@@ -164,7 +173,7 @@ String? _define(
   return null;
 }
 
-bool _defineBool(
+bool? _defineOptionalBool(
   HookInputUserDefines defines,
   Map<String, String> env,
   String key,
@@ -182,8 +191,19 @@ bool _defineBool(
     }
   }
   final e = env[envKey]?.trim().toLowerCase();
-  return e == 'true' || e == '1' || e == 'yes' || e == 'on';
+  if (e == null || e.isEmpty) return null;
+  if (e == 'true' || e == '1' || e == 'yes' || e == 'on') return true;
+  if (e == 'false' || e == '0' || e == 'no' || e == 'off') return false;
+  return null;
 }
+
+bool _defineBool(
+  HookInputUserDefines defines,
+  Map<String, String> env,
+  String key,
+  String envKey,
+) =>
+    _defineOptionalBool(defines, env, key, envKey) ?? false;
 
 String _targetKey(OS os, Architecture arch) {
   final osName = switch (os) {

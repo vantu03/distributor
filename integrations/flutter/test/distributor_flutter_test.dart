@@ -1,15 +1,30 @@
 // SPDX-License-Identifier: MIT
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:distributor_flutter/distributor_flutter.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:path/path.dart' as p;
+
+String? _tryFindMonorepoCli() {
+  final repoRoot = p.normalize(p.join(Directory.current.path, '..', '..'));
+  final os = Platform.isWindows ? 'windows' : (Platform.isMacOS ? 'macos' : 'linux');
+  final exeName = Platform.isWindows ? 'distributor.exe' : 'distributor';
+  for (final arch in const ['x64', 'arm64']) {
+    for (final cfg in const ['release', 'debug']) {
+      final exe = p.join(repoRoot, 'build', '$os-$arch-$cfg', 'bin', exeName);
+      if (File(exe).existsSync()) return exe;
+    }
+  }
+  return null;
+}
 
 void main() {
-  test('Prebuilt Native Assets loads libdistributor v1.0.6 with matching ABI and capabilities', () {
+  test('Prebuilt Native Assets loads libdistributor v1.0.7 with matching ABI and capabilities', () {
     expect(isDesktopNativeSupported, isTrue);
     expect(abiVersion, equals(1));
-    expect(libraryVersion, equals('1.0.6'));
+    expect(libraryVersion, equals('1.0.7'));
     expect(capabilities.https, isTrue);
     expect(capabilities.selfUpdate, isTrue);
     expect(capabilities.rollback, isTrue);
@@ -277,5 +292,193 @@ void main() {
     expect(compareSemVer('1.2.0-beta.2', '1.2.0-beta.10'), lessThan(0));
     expect(compareSemVer('1.2.0', '1.2.0-rc.1'), greaterThan(0));
     expect(compareSemVer('1.2.0+build.1', '1.2.0'), equals(0));
+  });
+
+  test('DownloadProgress typed model preserves Core-provided values without recomputing speed or ETA', () {
+    const downloading = DownloadProgress(
+      receivedBytes: 15 * 1024 * 1024,
+      totalBytes: 30 * 1024 * 1024,
+      resumedBytes: 10 * 1024 * 1024,
+      bytesPerSecond: 2.5 * 1024 * 1024,
+      elapsed: Duration(seconds: 2),
+      remainingSeconds: 6.0,
+      stage: DownloadStage.downloading,
+      usingDelta: true,
+    );
+    expect(downloading.received, equals(downloading.receivedBytes));
+    expect(downloading.total, equals(downloading.totalBytes));
+    expect(downloading.resumedBytes, equals(10 * 1024 * 1024));
+    expect(downloading.bytesPerSecond, equals(2.5 * 1024 * 1024));
+    expect(downloading.elapsed, equals(const Duration(seconds: 2)));
+    expect(downloading.remainingSeconds, equals(6.0));
+    expect(downloading.stage, equals(DownloadStage.downloading));
+    expect(downloading.usingDelta, isTrue);
+    expect(downloading.isIndeterminate, isFalse);
+    expect(downloading.percent, equals(50));
+
+    const unknownTotal = DownloadProgress(
+      receivedBytes: 1024,
+      totalBytes: 0,
+      bytesPerSecond: 512.0,
+      stage: DownloadStage.downloading,
+    );
+    expect(unknownTotal.isIndeterminate, isTrue);
+    expect(unknownTotal.remainingSeconds, isNull);
+    expect(unknownTotal.percent, equals(0));
+
+    const done = DownloadProgress(
+      receivedBytes: 1024,
+      totalBytes: 1024,
+      stage: DownloadStage.completed,
+    );
+    expect(done.isIndeterminate, isFalse);
+    expect(done.fraction, equals(1.0));
+    expect(done.percent, equals(100));
+  });
+
+  test('DesktopUpdateController streams Core stages, delta fallback, and resumedBytes end-to-end', () async {
+    final cli = _tryFindMonorepoCli();
+    if (cli == null || !isDesktopNativeSupported) return;
+
+    final tmp = Directory.systemTemp.createTempSync('distributor-flutter-prog-');
+    HttpServer? server;
+    DesktopUpdateController? controller;
+    try {
+      final project = Directory(p.join(tmp.path, 'project'))..createSync();
+      final repoDir = Directory(p.join(tmp.path, 'repo'))..createSync();
+      final installRoot = Directory(p.join(tmp.path, 'installed'));
+      final v1Dir = Directory(p.join(tmp.path, 'v1'))..createSync();
+      final v2Dir = Directory(p.join(tmp.path, 'v2'))..createSync();
+      final os = Platform.isWindows ? 'windows' : (Platform.isMacOS ? 'macos' : 'linux');
+      final entryName = Platform.isWindows ? 'demo.exe' : 'demo';
+
+      var prng = 0x99887766;
+      final sharedBytes = List<int>.generate(262144, (_) {
+        prng = (prng * 1664525 + 1013904223) & 0xffffffff;
+        return (prng >> 16) & 0xff;
+      });
+      File(p.join(v1Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.0.0\n');
+      File(p.join(v1Dir.path, 'assets.bin')).writeAsBytesSync(sharedBytes);
+      File(p.join(v2Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.1.0\n');
+      File(p.join(v2Dir.path, 'assets.bin')).writeAsBytesSync(sharedBytes);
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', p.join(v1Dir.path, entryName), p.join(v2Dir.path, entryName)]);
+      }
+
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final rel = req.uri.path.replaceFirst(RegExp(r'^/+'), '');
+        final file = File(p.join(repoDir.path, rel));
+        if (!file.existsSync()) {
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+          return;
+        }
+        final all = file.readAsBytesSync();
+        req.response.headers.contentLength = all.length;
+        req.response.add(all);
+        await req.response.close();
+      });
+      final repoUrl = 'http://127.0.0.1:${server.port}/';
+      final publishPathYaml = repoDir.path.replaceAll('\\', '/');
+
+      File(p.join(project.path, 'distributor.yaml')).writeAsStringSync('''
+app:
+  id: com.example.flutterprog
+  name: Flutter Prog
+  version: 1.0.0
+  entry: $entryName
+build:
+  provider: prebuilt
+targets:
+  $os:
+    formats: [distpkg]
+updates:
+  channel: stable
+  repository: $repoUrl
+signing:
+  release_key: keys/release.key
+  root_key: keys/root.key
+  root_metadata: keys/root.json
+output:
+  dir: dist
+  repository: dist/repository
+publish:
+  provider: local
+  path: "$publishPathYaml"
+package:
+  zstd_level: 1
+''');
+
+      Future<void> runCli(List<String> args) async {
+        final r = await Process.run(cli, args, workingDirectory: project.path);
+        expect(r.exitCode, equals(0), reason: 'CLI failed: ${r.stdout}\n${r.stderr}');
+      }
+
+      await runCli(['keygen', '--quiet']);
+      await runCli(['package', '--input', v1Dir.path, '--version', '1.0.0', '--quiet']);
+      await runCli(['package', '--input', v2Dir.path, '--version', '1.1.0', '--quiet']);
+      final pkg1 = Directory(p.join(project.path, 'dist', '1.0.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      final pkg2 = Directory(p.join(project.path, 'dist', '1.1.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      await runCli(['delta', '--from', pkg1, '--to', pkg2, '--quiet']);
+      await runCli(['release', '--version', '1.0.0', '--quiet']);
+      await runCli(['release', '--version', '1.1.0', '--quiet']);
+      await runCli(['publish', '--quiet']);
+      await runCli([
+        'install',
+        pkg1,
+        '--install-root',
+        installRoot.path,
+        '--source',
+        repoUrl,
+        '--no-desktop',
+        '--quiet',
+      ]);
+
+      // Corrupt the delta on server so controller observes delta -> fallingBackToFull -> full -> completed.
+      final envelope = jsonDecode(File(p.join(repoDir.path, 'release.stable.json')).readAsStringSync())
+          as Map<String, Object?>;
+      final index = jsonDecode(utf8.decode(base64Decode(envelope['payload']! as String))) as Map<String, Object?>;
+      final rel110 = (index['releases']! as List).cast<Map<String, Object?>>().firstWhere((r) => r['version'] == '1.1.0');
+      final artifacts = (rel110['artifacts']! as List).cast<Map<String, Object?>>();
+      final deltaArt = artifacts.firstWhere((a) => a['kind'] == 'delta');
+      final deltaFile = File(p.join(repoDir.path, deltaArt['url']! as String));
+      final badDelta = deltaFile.readAsBytesSync();
+      badDelta[badDelta.length ~/ 2] ^= 0xff;
+      deltaFile.writeAsBytesSync(badDelta);
+
+      final client = DistributorClient.open(DistributorClientOptions(installRoot: installRoot.path));
+      controller = DesktopUpdateController(client);
+      final seen = <DownloadProgress>[];
+      controller.addListener(() {
+        final p = controller!.progress;
+        if (p != null) seen.add(p);
+      });
+
+      final info = await controller.checkForUpdates();
+      expect(info?.hasUpdate, isTrue);
+      expect(controller.usingDelta, isTrue);
+
+      final ok = await controller.downloadUpdate();
+      expect(ok, isTrue);
+      expect(controller.phase, equals(UpdatePhase.readyToApply));
+      expect(controller.downloadStage, equals(DownloadStage.completed));
+      expect(controller.usingDelta, isFalse);
+      expect(seen.any((e) => e.stage == DownloadStage.fallingBackToFull && !e.usingDelta), isTrue);
+      expect(seen.any((e) => e.stage == DownloadStage.extracting && !e.usingDelta), isTrue);
+      expect(seen.last.stage, equals(DownloadStage.completed));
+    } finally {
+      controller?.dispose();
+      await server?.close(force: true);
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
   });
 }

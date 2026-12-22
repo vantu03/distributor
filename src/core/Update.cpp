@@ -851,7 +851,7 @@ Result<UpdateInfo> UpdateClient::evaluate_remote_release(const RemoteReleaseInpu
     return info;
 }
 
-Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& progress, const CancelToken& cancel) {
+Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn& progress, const CancelToken& cancel) {
     if (!update.available) return fail(Errc::invalid_argument, "no update to download");
     if (check_only_) {
         return fail(Errc::unsupported, "in-app update download is not supported in check-only mode");
@@ -869,9 +869,10 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
     }
     DIST_ASSIGN(const InstallState s, load_state(layout_));
     const std::string v = target.to_string();
+    ProgressTracker tracker(progress);
     std::error_code ec;
     if (s.pending == v && stdfs::is_directory(layout_.version_dir(v), ec)) {
-        if (progress) progress(update.download_size, update.download_size);
+        tracker.complete(update.using_delta, update.download_size);
         return {};  // already staged
     }
     if (v == s.current) return fail(Errc::state, "version " + v + " is already installed");
@@ -887,8 +888,8 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
     }
     package::ExpectedIdentity expect{s.app_id, s.os, target_arch, target};
 
-    auto download_and_verify = [&](const package::Artifact& art, std::string_view suffix,
-                                   stdfs::path& out_verified) -> Result<> {
+    auto download_and_verify = [&](const package::Artifact& art, std::string_view suffix, bool is_delta,
+                                   stdfs::path& out_verified, std::uint64_t& out_size) -> Result<> {
         const std::string base_name = std::format("{}-{}-{}-{}-{}", s.app_id, v, s.os, target_arch, suffix);
         const stdfs::path partial = layout_.cache_dir() / fs::from_utf8(base_name + ".partial");
         out_verified = layout_.cache_dir() / fs::from_utf8(base_name);
@@ -897,14 +898,22 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
         req.allow_insecure_http = options_.allow_insecure_http;
         req.headers = !update.request_headers.empty() ? update.request_headers : merge_headers(std::nullopt, {});
         log(LogLevel::info, "downloading " + req.url);
-        DIST_TRY(net::download(req, partial, art.size, progress, cancel));
+        tracker.set_using_delta(is_delta);
+        DIST_TRY(net::download(
+            req, partial, art.size,
+            [&tracker](const net::TransferEvent& ev) { tracker.on_transfer(ev); }, cancel));
         DIST_ASSIGN(fs::File f, fs::File::open(partial, fs::File::Mode::read));
         DIST_ASSIGN(const std::uint64_t size, f.size());
         (void)f.close();
+        out_size = size;
         if (art.size != 0 && size != art.size) {
             return fail(Errc::corrupt, std::format("downloaded {} bytes, release metadata declares {}", size, art.size));
         }
-        DIST_ASSIGN(const auto digest, crypto::sha256_file(partial));
+        tracker.begin_stage(ProgressStage::verifying, is_delta, size);
+        DIST_ASSIGN(const auto digest,
+                    crypto::sha256_file(
+                        partial, [&tracker](std::uint64_t d, std::uint64_t t) { tracker.update_stage(d, t); },
+                        cancel));
         if (crypto::hex(digest) != art.sha256) {
             (void)fs::remove_all(partial);
             return fail(Errc::hash_mismatch, "downloaded package does not match the signed release metadata");
@@ -913,9 +922,12 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
     };
 
     std::optional<package::Manifest> staged_manifest;
+    bool used_delta = false;
+    std::uint64_t final_package_bytes = 0;
     if (update.delta_artifact) {
         stdfs::path verified_delta;
-        auto dr = download_and_verify(*update.delta_artifact, "delta.distdelta", verified_delta);
+        std::uint64_t delta_file_bytes = 0;
+        auto dr = download_and_verify(*update.delta_artifact, "delta.distdelta", true, verified_delta, delta_file_bytes);
         if (dr) {
             log(LogLevel::info, std::format("applying delta {} -> {}", s.current, v));
             const stdfs::path delta_source = [&]() -> stdfs::path {
@@ -928,31 +940,44 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
                 }
                 return layout_.version_dir(s.current);
             }();
-            auto applied = package::apply_delta(verified_delta, delta_source, staging, root, expect, s.current,
-                                                nullptr, cancel);
+            tracker.begin_stage(ProgressStage::applying_delta, true, 0);
+            auto applied = package::apply_delta(
+                verified_delta, delta_source, staging, root, expect, s.current,
+                [&tracker](std::uint64_t d, std::uint64_t t) { tracker.update_stage(d, t); }, cancel);
             (void)fs::remove_all(verified_delta);
             if (applied) {
                 staged_manifest = std::move(*applied);
+                used_delta = true;
+                final_package_bytes = delta_file_bytes;
             } else if (applied.error().code == Errc::cancelled) {
                 return std::unexpected(applied.error());
             } else {
                 log(LogLevel::warning, "delta apply failed (" + applied.error().describe() + "); falling back to full package");
                 (void)fs::remove_all(staging);
+                tracker.begin_stage(ProgressStage::falling_back_to_full, false, update.artifact.size);
             }
         } else if (dr.error().code == Errc::cancelled) {
             return std::unexpected(dr.error());
         } else {
             log(LogLevel::warning, "delta download failed (" + dr.error().describe() + "); falling back to full package");
+            tracker.begin_stage(ProgressStage::falling_back_to_full, false, update.artifact.size);
         }
     }
 
     if (!staged_manifest) {
         stdfs::path verified;
-        DIST_TRY(download_and_verify(update.artifact, "full.distpkg", verified));
+        std::uint64_t full_file_bytes = 0;
+        DIST_TRY(download_and_verify(update.artifact, "full.distpkg", false, verified, full_file_bytes));
         log(LogLevel::info, "verifying and staging " + v);
-        DIST_ASSIGN(package::Manifest m, package::extract_package(verified, staging, root, expect, nullptr, cancel));
+        tracker.begin_stage(ProgressStage::extracting, false, 0);
+        DIST_ASSIGN(package::Manifest m,
+                    package::extract_package(
+                        verified, staging, root, expect,
+                        [&tracker](std::uint64_t d, std::uint64_t t) { tracker.update_stage(d, t); }, cancel));
         (void)fs::remove_all(verified);
         staged_manifest = std::move(m);
+        used_delta = false;
+        final_package_bytes = full_file_bytes;
     }
 
     if (options_.require_os_signature) {
@@ -979,6 +1004,7 @@ Result<> UpdateClient::download(const UpdateInfo& update, const ProgressFn& prog
     fresh.last_error.clear();
     DIST_TRY(save_state(layout_, fresh));
     log(LogLevel::info, "update " + v + " is staged and ready to apply");
+    tracker.complete(used_delta, final_package_bytes);
     return {};
 }
 

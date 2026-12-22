@@ -512,6 +512,7 @@ Result<Manifest> apply_delta(const stdfs::path& delta_file, const stdfs::path& s
     auto applied = [&]() -> Result<> {
         std::vector<std::byte> buf(io_buffer);
         std::uint64_t done = 0;
+        if (progress) progress(0, total);
         for (const auto& de : dm.entries) {
             DIST_TRY(cancel.check());
             const stdfs::path out_path = destination / fs::from_utf8(de.path);
@@ -542,6 +543,7 @@ Result<Manifest> apply_delta(const stdfs::path& delta_file, const stdfs::path& s
                     crypto::Sha256 h;
                     std::uint64_t copied = 0;
                     for (;;) {
+                        DIST_TRY(cancel.check());
                         DIST_ASSIGN(const std::size_t n, in.read(buf));
                         if (n == 0) break;
                         if (copied + n > de.size) return fail(Errc::hash_mismatch, "source file grew: " + de.source_path);
@@ -568,6 +570,7 @@ Result<Manifest> apply_delta(const stdfs::path& delta_file, const stdfs::path& s
                     DIST_ASSIGN(fs::File out, fs::File::open(out_path, fs::File::Mode::write_new, de.mode & 0111));
                     crypto::Sha256 h;
                     for (;;) {
+                        DIST_TRY(cancel.check());
                         DIST_ASSIGN(const std::size_t n, d->tar->read_data(buf));
                         if (n == 0) break;
                         h.update(std::span(buf).first(n));
@@ -614,6 +617,7 @@ Result<Manifest> apply_delta(const stdfs::path& delta_file, const stdfs::path& s
                 }
             }
         }
+        if (progress && done < total) progress(total, total);
         tar::Entry trailing;
         DIST_ASSIGN(const bool extra, d->tar->next(trailing));
         if (extra) return fail(Errc::corrupt, "delta contains extra archive entry: " + trailing.path);

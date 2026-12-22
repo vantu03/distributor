@@ -1,5 +1,5 @@
 name: distributor_flutter_example
-description: Headless example demonstrating distributor_flutter update checks.
+description: Minimal Cupertino custom-UI example demonstrating distributor_flutter updates and real-time Core progress.
 publish_to: none
 
 environment:

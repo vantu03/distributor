@@ -81,6 +81,15 @@ enum {
     DISTRIBUTOR_LOG_ERROR = 4
 };
 
+enum {
+    DISTRIBUTOR_PROGRESS_STAGE_DOWNLOADING = 0,
+    DISTRIBUTOR_PROGRESS_STAGE_VERIFYING = 1,
+    DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA = 2,
+    DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL = 3,
+    DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING = 4,
+    DISTRIBUTOR_PROGRESS_STAGE_COMPLETED = 5
+};
+
 /* Capability bits returned by distributor_capabilities(). */
 #define DISTRIBUTOR_CAP_HTTPS ((uint64_t)1 << 0)
 #define DISTRIBUTOR_CAP_SELF_UPDATE ((uint64_t)1 << 1)
@@ -90,8 +99,26 @@ enum {
 typedef struct distributor_context distributor_context;
 typedef struct distributor_operation distributor_operation;
 
+typedef struct distributor_progress_info {
+    uint32_t struct_size;
+    int32_t stage;              /* DISTRIBUTOR_PROGRESS_STAGE_* */
+    int32_t using_delta;        /* 1: .distdelta patch active; 0: full .distpkg */
+    uint32_t reserved;          /* reserved, always 0 */
+    uint64_t received_bytes;    /* current bytes of active package/stage */
+    uint64_t total_bytes;       /* total bytes if known, 0 if unknown */
+    uint64_t resumed_bytes;     /* bytes already on disk before resuming HTTP */
+    uint64_t elapsed_ms;        /* monotonic elapsed milliseconds */
+    double bytes_per_second;    /* smoothed active download rate excluding resumed_bytes (0 if unavailable) */
+    double remaining_seconds;   /* estimated ETA in seconds (< 0 when unavailable) */
+} distributor_progress_info;
+
 typedef void (*distributor_log_fn)(void* user_data, int32_t level, const char* message);
 typedef void (*distributor_progress_fn)(void* user_data, uint64_t done, uint64_t total);
+/* Extended progress callback backed by the single core lifecycle tracker.
+ * Note: `progress` points to an event valid for the duration of the callback;
+ * asynchronous FFI listeners (e.g. Dart NativeCallable.listener) should drain
+ * events safely via distributor_operation_pop_progress(). */
+typedef void (*distributor_progress_ex_fn)(void* user_data, const distributor_progress_info* progress);
 /* Called exactly once when an asynchronous operation finishes. */
 typedef void (*distributor_complete_fn)(void* user_data, distributor_status status, const char* error_message);
 
@@ -274,6 +301,9 @@ DISTRIBUTOR_API distributor_status distributor_get_update_info(distributor_conte
 /* Blocking download + verification + staging of the last checked update. */
 DISTRIBUTOR_API distributor_status distributor_download(distributor_context* context, distributor_progress_fn progress,
                                                         void* user_data);
+DISTRIBUTOR_API void distributor_progress_info_init(distributor_progress_info* info);
+DISTRIBUTOR_API distributor_status distributor_download_ex(distributor_context* context,
+                                                           distributor_progress_ex_fn progress, void* user_data);
 
 DISTRIBUTOR_API distributor_status distributor_check_async(distributor_context* context,
                                                            distributor_complete_fn on_complete, void* user_data,
@@ -287,6 +317,17 @@ DISTRIBUTOR_API distributor_status distributor_download_async(distributor_contex
                                                               distributor_progress_fn progress,
                                                               distributor_complete_fn on_complete, void* user_data,
                                                               distributor_operation** out_operation);
+DISTRIBUTOR_API distributor_status distributor_download_async_ex(distributor_context* context,
+                                                                 distributor_progress_ex_fn progress,
+                                                                 distributor_complete_fn on_complete, void* user_data,
+                                                                 distributor_operation** out_operation);
+/* Pops the oldest buffered progress event from an async download operation
+ * started with distributor_download_async_ex(). Returns 1 if an event was
+ * written to out_info, 0 if empty. Safe to call from any thread (e.g. Dart
+ * NativeCallable.listener). Caller must initialise out_info->struct_size via
+ * distributor_progress_info_init(). */
+DISTRIBUTOR_API int32_t distributor_operation_pop_progress(distributor_operation* operation,
+                                                           distributor_progress_info* out_info);
 /* Thread-safe; may be called from callbacks. */
 DISTRIBUTOR_API void distributor_operation_cancel(distributor_operation* operation);
 /* Blocks until the operation has finished and returns its status. */

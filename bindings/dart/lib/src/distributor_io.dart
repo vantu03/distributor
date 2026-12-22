@@ -503,13 +503,57 @@ final class DistributorClient {
     });
   }
 
+  static DownloadStage _stageFromNative(int stage) {
+    switch (stage) {
+      case c.DISTRIBUTOR_PROGRESS_STAGE_VERIFYING:
+        return DownloadStage.verifying;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA:
+        return DownloadStage.applyingDelta;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL:
+        return DownloadStage.fallingBackToFull;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING:
+        return DownloadStage.extracting;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_COMPLETED:
+        return DownloadStage.completed;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_DOWNLOADING:
+      default:
+        return DownloadStage.downloading;
+    }
+  }
+
   Stream<DownloadProgress> downloadUpdatesStream() {
     final ctx = _requireCtx();
     late final StreamController<DownloadProgress> controller;
     ffi.Pointer<c.distributor_operation>? op;
-    ffi.NativeCallable<c.distributor_progress_fn_native>? progressCb;
+    ffi.NativeCallable<c.distributor_progress_ex_fn_native>? progressCb;
     ffi.NativeCallable<c.distributor_complete_fn_native>? completeCb;
     var cleaned = false;
+
+    void drainProgress() {
+      final active = op;
+      if (active == null || controller.isClosed) return;
+      using((arena) {
+        final raw = arena<c.distributor_progress_info>();
+        c.distributor_progress_info_init(raw);
+        while (!controller.isClosed &&
+            c.distributor_operation_pop_progress(active, raw) != 0) {
+          final rem = raw.ref.remaining_seconds;
+          controller.add(
+            DownloadProgress(
+              receivedBytes: raw.ref.received_bytes,
+              totalBytes: raw.ref.total_bytes,
+              resumedBytes: raw.ref.resumed_bytes,
+              bytesPerSecond: raw.ref.bytes_per_second,
+              elapsed: Duration(milliseconds: raw.ref.elapsed_ms),
+              remainingSeconds: rem >= 0.0 && rem.isFinite ? rem : null,
+              stage: _stageFromNative(raw.ref.stage),
+              usingDelta: raw.ref.using_delta != 0,
+            ),
+          );
+          c.distributor_progress_info_init(raw);
+        }
+      });
+    }
 
     void cleanup() {
       if (cleaned) return;
@@ -526,15 +570,14 @@ final class DistributorClient {
 
     controller = StreamController<DownloadProgress>(
       onListen: () {
-        progressCb = ffi.NativeCallable<c.distributor_progress_fn_native>.listener(
-          (ffi.Pointer<ffi.Void> _, int done, int total) {
-            if (!controller.isClosed) {
-              controller.add(DownloadProgress(received: done, total: total));
-            }
+        progressCb = ffi.NativeCallable<c.distributor_progress_ex_fn_native>.listener(
+          (ffi.Pointer<ffi.Void> _, ffi.Pointer<c.distributor_progress_info> _) {
+            drainProgress();
           },
         );
         completeCb = ffi.NativeCallable<c.distributor_complete_fn_native>.listener(
           (ffi.Pointer<ffi.Void> _, int status, ffi.Pointer<ffi.Char> _) {
+            drainProgress();
             final opErr = (status != c.DISTRIBUTOR_OK && op != null)
                 ? _readOpError(op!)
                 : '';
@@ -550,7 +593,7 @@ final class DistributorClient {
         try {
           op = using((arena) {
             final outOp = arena<ffi.Pointer<c.distributor_operation>>();
-            final st = c.distributor_download_async(
+            final st = c.distributor_download_async_ex(
               ctx,
               progressCb!.nativeFunction,
               completeCb!.nativeFunction,
@@ -563,6 +606,7 @@ final class DistributorClient {
             return outOp.value;
           });
           _activeOp = op;
+          drainProgress();
         } catch (e, st) {
           cleanup();
           controller.addError(e, st);

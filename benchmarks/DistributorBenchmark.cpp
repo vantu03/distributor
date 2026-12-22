@@ -2,8 +2,11 @@
 // Native benchmark measuring real throughput, compression ratios, delta
 // savings, and peak resident memory (VmHWM on Linux) on a realistic 32 MiB
 // desktop application tree (incompressible binaries + compressible assets).
+#include "LocalHttpServer.hpp"
+#include "core/ProgressTracker.hpp"
 #include "foundation/Crypto.hpp"
 #include "foundation/Fs.hpp"
+#include "foundation/Http.hpp"
 #include "foundation/Runtime.hpp"
 #include "package/Delta.hpp"
 #include "package/LinuxPackages.hpp"
@@ -12,10 +15,12 @@
 #include "package/Signing.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <random>
+#include <vector>
 
 using namespace distributor;
 using namespace distributor::package;
@@ -175,6 +180,97 @@ int main() {
     std::printf("  native .sqfs (SquashFS 4):  %6.2f MiB in %.3f s\n",
                 static_cast<double>(sqfs.size) / (1024.0 * 1024.0), seconds_since(t0));
 
-    std::printf("  %s\n", peak_rss_kb().c_str());
+    // --- Progress callback throttling, CPU overhead, and speed accuracy -----
+    std::printf("\nProgress Engine Benchmark:\n");
+    {
+        // 1. CPU overhead of ProgressTracker hot-path over 100,000 chunks.
+        using Clock = core::ProgressTracker::Clock;
+        using Ms = std::chrono::milliseconds;
+        const auto sim_t0 = Clock::now();
+        std::uint64_t unthrottled_cbs = 0;
+        std::uint64_t throttled_cbs = 0;
+        constexpr int kChunks = 100000;
+        constexpr std::uint64_t kChunkBytes = 16384;
+        constexpr std::uint64_t kTotalBytes = static_cast<std::uint64_t>(kChunks) * kChunkBytes;
+
+        core::ProgressTracker unthrottled([&](const core::UpdateProgress&) { ++unthrottled_cbs; }, Ms(0), sim_t0);
+        auto cpu_t0 = Clock::now();
+        for (int i = 0; i < kChunks; ++i) {
+            unthrottled.on_transfer(
+                net::TransferEvent{static_cast<std::uint64_t>(i + 1) * kChunkBytes, kTotalBytes, 0, kChunkBytes,
+                                   i == 0, i + 1 == kChunks},
+                sim_t0 + std::chrono::microseconds(i * 100));
+        }
+        const double unthrottled_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu_t0).count();
+
+        core::ProgressTracker throttled([&](const core::UpdateProgress&) { ++throttled_cbs; }, Ms(100), sim_t0);
+        cpu_t0 = Clock::now();
+        for (int i = 0; i < kChunks; ++i) {
+            throttled.on_transfer(
+                net::TransferEvent{static_cast<std::uint64_t>(i + 1) * kChunkBytes, kTotalBytes, 0, kChunkBytes,
+                                   i == 0, i + 1 == kChunks},
+                sim_t0 + std::chrono::microseconds(i * 100));
+        }
+        const double throttled_ms = std::chrono::duration<double, std::milli>(Clock::now() - cpu_t0).count();
+        std::printf(
+            "  synthetic 100k chunks (10s): raw=%llu cbs (%.2f ms, %.0f ns/chunk) -> throttled=%llu cbs (%.2f ms, %.0f ns/chunk, -%.2f%% cbs)\n",
+            static_cast<unsigned long long>(unthrottled_cbs), unthrottled_ms, (unthrottled_ms * 1e6) / kChunks,
+            static_cast<unsigned long long>(throttled_cbs), throttled_ms, (throttled_ms * 1e6) / kChunks,
+            100.0 * (1.0 - static_cast<double>(throttled_cbs) / static_cast<double>(unthrottled_cbs)));
+
+        // 2. Real loopback HTTP transfer: raw chunk callbacks vs 100 ms throttled callbacks + speed accuracy.
+        const stdfs::path http_dir = tmp / "http";
+        stdfs::create_directories(http_dir);
+        const std::string http_blob = make_blob(2u << 20, 777, false);  // 2.0 MiB
+        (void)fs::write_file_atomic(http_dir / "payload.distpkg", http_blob);
+
+        test::LocalHttpServer server(http_dir);
+        server.set_chunk_size(16384);
+        constexpr std::uint64_t kTargetBps = 2u << 20;  // 2.0 MiB/s (~1.0s fresh, ~0.5s resumed)
+        server.throttle_bytes_per_second(kTargetBps);
+
+        auto measure_http = [&](const char* label, std::uint64_t pre_resumed) {
+            const stdfs::path dest = tmp / (std::string("dl-") + label + ".partial");
+            (void)fs::remove_all(dest);
+            if (pre_resumed > 0) {
+                (void)fs::write_file_atomic(dest, std::string_view(http_blob.data(), static_cast<std::size_t>(pre_resumed)));
+            }
+            std::uint64_t raw_events = 0;
+            std::vector<double> steady_rates;
+            core::ProgressTracker tracker(
+                [&](const core::UpdateProgress& p) {
+                    if (p.stage == core::ProgressStage::downloading && p.bytes_per_second > 0.0 &&
+                        p.received_bytes < p.total_bytes) {
+                        steady_rates.push_back(p.bytes_per_second);
+                    }
+                },
+                Ms(100));
+            net::Request req;
+            req.url = server.base_url() + "payload.distpkg";
+            const auto dl_t0 = Clock::now();
+            const auto dl_res = net::download(
+                req, dest, http_blob.size(),
+                [&](const net::TransferEvent& ev) {
+                    ++raw_events;
+                    tracker.on_transfer(ev);
+                },
+                CancelToken{});
+            const double wall_s = std::chrono::duration<double>(Clock::now() - dl_t0).count();
+            const double actual_bps = static_cast<double>(http_blob.size() - pre_resumed) / wall_s;
+            const double reported_bps = steady_rates.empty() ? 0.0 : steady_rates.back();
+            const double err_pct =
+                actual_bps > 0.0 ? 100.0 * std::abs(reported_bps - actual_bps) / actual_bps : 0.0;
+            std::printf(
+                "  loopback HTTP (%-7s): raw=%llu cbs -> throttled=%llu cbs | actual=%.2f MiB/s reported=%.2f MiB/s (err=%.1f%%, ok=%d)\n",
+                label, static_cast<unsigned long long>(raw_events),
+                static_cast<unsigned long long>(tracker.emitted_count()), actual_bps / (1024.0 * 1024.0),
+                reported_bps / (1024.0 * 1024.0), err_pct, dl_res ? 1 : 0);
+        };
+
+        measure_http("fresh", 0);
+        measure_http("resumed", http_blob.size() / 2);
+    }
+
+    std::printf("\n  %s\n", peak_rss_kb().c_str());
     return 0;
 }

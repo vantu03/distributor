@@ -202,7 +202,13 @@ package:
         events.add(progress);
       }
       expect(events, isNotEmpty);
+      expect(events.any((e) => e.stage == DownloadStage.downloading), isTrue);
+      expect(events.any((e) => e.stage == DownloadStage.verifying), isTrue);
+      expect(events.any((e) => e.stage == DownloadStage.applyingDelta || e.stage == DownloadStage.extracting), isTrue);
+      expect(events.last.stage, equals(DownloadStage.completed));
       expect(events.last.percent, equals(100));
+      expect(events.last.receivedBytes, equals(events.last.totalBytes));
+      expect(events.last.elapsed, greaterThanOrEqualTo(Duration.zero));
 
       final after = client.getInstallInfo();
       expect(after.pendingVersion, equals('1.1.0'));
@@ -356,6 +362,11 @@ package:
         events.add(progress);
       }
       expect(events, isNotEmpty);
+      expect(events.any((e) => e.stage == DownloadStage.downloading && e.usingDelta), isTrue);
+      expect(events.any((e) => e.stage == DownloadStage.verifying && e.usingDelta), isTrue);
+      expect(events.any((e) => e.stage == DownloadStage.applyingDelta && e.usingDelta), isTrue);
+      expect(events.last.stage, equals(DownloadStage.completed));
+      expect(events.last.usingDelta, isTrue);
       expect(events.last.percent, equals(100));
 
       final after = client.getInstallInfo();
@@ -364,6 +375,202 @@ package:
         File(p.join(installRoot.path, 'versions', '1.1.0', entryName)).readAsStringSync(),
         contains('echo 1.1.0'),
       );
+    } finally {
+      client?.dispose();
+      await server?.close(force: true);
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('Dart progress stream reports delta fallback, Range resume, unknown total, and never completes on bad checksum',
+      () async {
+    final cli = _cliPath();
+    final tmp = Directory.systemTemp.createTempSync('distributor-dart-progress-edge-');
+    HttpServer? server;
+    DistributorClient? client;
+    try {
+      final project = Directory(p.join(tmp.path, 'project'))..createSync();
+      final repoDir = Directory(p.join(tmp.path, 'repo'))..createSync();
+      final installRoot = Directory(p.join(tmp.path, 'installed'));
+      final v1Dir = Directory(p.join(tmp.path, 'v1'))..createSync();
+      final v2Dir = Directory(p.join(tmp.path, 'v2'))..createSync();
+
+      final os = _hostOs();
+      final entryName = Platform.isWindows ? 'demo.exe' : 'demo';
+      var prng = 0x55aa1234;
+      final sharedBytes = List<int>.generate(262144, (_) {
+        prng = (prng * 1664525 + 1013904223) & 0xffffffff;
+        return (prng >> 16) & 0xff;
+      });
+      File(p.join(v1Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.0.0\n');
+      File(p.join(v1Dir.path, 'assets.bin')).writeAsBytesSync(sharedBytes);
+      File(p.join(v2Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.1.0\n');
+      File(p.join(v2Dir.path, 'assets.bin')).writeAsBytesSync(sharedBytes);
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', p.join(v1Dir.path, entryName), p.join(v2Dir.path, entryName)]);
+      }
+
+      var omitContentLength = false;
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final rel = req.uri.path.replaceFirst(RegExp(r'^/+'), '');
+        final file = File(p.join(repoDir.path, rel));
+        if (!file.existsSync()) {
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+          return;
+        }
+        final all = file.readAsBytesSync();
+        final range = req.headers.value(HttpHeaders.rangeHeader);
+        if (range != null && range.startsWith('bytes=')) {
+          final start = int.parse(range.substring(6).split('-').first);
+          final slice = all.sublist(start);
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-${all.length - 1}/${all.length}');
+          req.response.headers.contentLength = slice.length;
+          req.response.add(slice);
+          await req.response.close();
+          return;
+        }
+        if (omitContentLength) {
+          req.response.headers.chunkedTransferEncoding = true;
+          req.response.add(all);
+          await req.response.close();
+          return;
+        }
+        req.response.headers.contentLength = all.length;
+        req.response.add(all);
+        await req.response.close();
+      });
+      final repoUrl = 'http://127.0.0.1:${server.port}/';
+      final publishPathYaml = repoDir.path.replaceAll('\\', '/');
+
+      File(p.join(project.path, 'distributor.yaml')).writeAsStringSync('''
+app:
+  id: com.example.progedge
+  name: Prog Edge
+  version: 1.0.0
+  entry: $entryName
+build:
+  provider: prebuilt
+targets:
+  $os:
+    formats: [distpkg]
+updates:
+  channel: stable
+  repository: $repoUrl
+signing:
+  release_key: keys/release.key
+  root_key: keys/root.key
+  root_metadata: keys/root.json
+output:
+  dir: dist
+  repository: dist/repository
+publish:
+  provider: local
+  path: "$publishPathYaml"
+package:
+  zstd_level: 1
+''');
+
+      Future<void> runCli(List<String> args) async {
+        final r = await Process.run(cli, args, workingDirectory: project.path);
+        expect(r.exitCode, equals(0), reason: 'CLI failed: ${r.stdout}\n${r.stderr}');
+      }
+
+      await runCli(['keygen', '--quiet']);
+      await runCli(['package', '--input', v1Dir.path, '--version', '1.0.0', '--quiet']);
+      await runCli(['package', '--input', v2Dir.path, '--version', '1.1.0', '--quiet']);
+      final pkg1 = Directory(p.join(project.path, 'dist', '1.0.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      final pkg2 = Directory(p.join(project.path, 'dist', '1.1.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      await runCli(['delta', '--from', pkg1, '--to', pkg2, '--quiet']);
+      await runCli(['release', '--version', '1.0.0', '--quiet']);
+      await runCli(['release', '--version', '1.1.0', '--quiet']);
+      await runCli(['publish', '--quiet']);
+      await runCli([
+        'install',
+        pkg1,
+        '--install-root',
+        installRoot.path,
+        '--source',
+        repoUrl,
+        '--no-desktop',
+        '--quiet',
+      ]);
+
+      final envelope = jsonDecode(File(p.join(repoDir.path, 'release.stable.json')).readAsStringSync())
+          as Map<String, Object?>;
+      final index = jsonDecode(utf8.decode(base64Decode(envelope['payload']! as String))) as Map<String, Object?>;
+      final rel110 = (index['releases']! as List).cast<Map<String, Object?>>().firstWhere((r) => r['version'] == '1.1.0');
+      final artifacts = (rel110['artifacts']! as List).cast<Map<String, Object?>>();
+      final fullArt = artifacts.firstWhere((a) => a['kind'] == 'full');
+      final deltaArt = artifacts.firstWhere((a) => a['kind'] == 'delta');
+
+      client = DistributorClient.open(DistributorClientOptions(installRoot: installRoot.path));
+
+      // 1. Bad full checksum must fail in verifying and NEVER emit DownloadStage.completed.
+      client.evaluateUpdate(
+        DistributorRemoteRelease(
+          version: '1.1.0',
+          downloadUrl: '$repoUrl${fullArt['url']}',
+          sha256: '0' * 64,
+          downloadSize: (fullArt['size']! as num).toInt(),
+        ),
+      );
+      final badEvents = <DownloadProgress>[];
+      Object? caught;
+      try {
+        await for (final ev in client.downloadUpdatesStream()) {
+          badEvents.add(ev);
+        }
+      } catch (e) {
+        caught = e;
+      }
+      expect(caught, isA<DistributorException>().having((e) => e.isSecurityError, 'isSecurityError', isTrue));
+      expect(badEvents.any((e) => e.stage == DownloadStage.verifying), isTrue);
+      expect(badEvents.any((e) => e.stage == DownloadStage.completed), isFalse);
+
+      // 2. Corrupt delta + unknown Content-Length on full -> fallingBackToFull + indeterminate download + completed.
+      final deltaFile = File(p.join(repoDir.path, deltaArt['url']! as String));
+      final badDelta = deltaFile.readAsBytesSync();
+      badDelta[badDelta.length ~/ 2] ^= 0xff;
+      deltaFile.writeAsBytesSync(badDelta);
+      omitContentLength = true;
+
+      client.evaluateUpdate(
+        DistributorRemoteRelease(
+          version: '1.1.0',
+          downloadUrl: '$repoUrl${fullArt['url']}',
+          sha256: fullArt['sha256']! as String,
+          downloadSize: 0, // unknown metadata size + chunked transfer without Content-Length
+          deltaUrl: '$repoUrl${deltaArt['url']}',
+          deltaSha256: deltaArt['sha256']! as String,
+          deltaSize: (deltaArt['size']! as num).toInt(),
+          deltaFromVersion: '1.0.0',
+        ),
+      );
+      final fbEvents = <DownloadProgress>[];
+      await for (final ev in client.downloadUpdatesStream()) {
+        fbEvents.add(ev);
+      }
+      expect(fbEvents.any((e) => e.stage == DownloadStage.fallingBackToFull && !e.usingDelta), isTrue);
+      expect(
+        fbEvents.any((e) =>
+            e.stage == DownloadStage.downloading && !e.usingDelta && e.totalBytes == 0 && e.isIndeterminate && e.remainingSeconds == null),
+        isTrue,
+      );
+      expect(fbEvents.any((e) => e.stage == DownloadStage.extracting && !e.usingDelta), isTrue);
+      expect(fbEvents.last.stage, equals(DownloadStage.completed));
+      expect(fbEvents.last.usingDelta, isFalse);
+      expect(fbEvents.last.receivedBytes, equals((fullArt['size']! as num).toInt()));
     } finally {
       client?.dispose();
       await server?.close(force: true);

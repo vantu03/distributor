@@ -45,6 +45,26 @@ std::optional<std::uint64_t> query_content_length(HINTERNET req) {
     return value;
 }
 
+std::optional<std::uint64_t> query_content_range_total(HINTERNET req) {
+    wchar_t buf[128]{};
+    DWORD bytes = sizeof(buf) - sizeof(wchar_t);
+    if (!::WinHttpQueryHeaders(req, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, buf, &bytes,
+                               WINHTTP_NO_HEADER_INDEX)) {
+        return std::nullopt;
+    }
+    const std::string utf8 = fs::to_utf8(std::filesystem::path(buf));
+    const auto slash = utf8.rfind('/');
+    if (slash == std::string::npos || slash + 1 >= utf8.size()) return std::nullopt;
+    std::string_view sv(utf8.data() + slash + 1, utf8.size() - slash - 1);
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t')) sv.remove_prefix(1);
+    while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r' || sv.back() == '\n')) sv.remove_suffix(1);
+    if (sv.empty() || sv == "*") return std::nullopt;
+    std::uint64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    if (ec != std::errc{} || ptr != sv.data() + sv.size()) return std::nullopt;
+    return value;
+}
+
 }  // namespace
 
 struct WinHandle {
@@ -82,9 +102,10 @@ Result<ParsedUrl> crack_url(const std::string& utf8) {
     return out;
 }
 
-Result<long> winhttp_stream(const Request& r, std::uint64_t resume_from, std::uint64_t limit,
-                            const std::function<Result<>(std::span<const std::byte>, long status)>& on_chunk,
-                            const CancelToken& cancel) {
+Result<long> winhttp_stream(
+    const Request& r, std::uint64_t resume_from, std::uint64_t limit,
+    const std::function<Result<>(std::span<const std::byte>, long status, std::uint64_t response_total)>& on_chunk,
+    const CancelToken& cancel) {
     DIST_ASSIGN(const auto url, crack_url(r.url));
     WinHandle session{::WinHttpOpen(L"Distributor/0.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                     WINHTTP_NO_PROXY_BYPASS, 0)};
@@ -121,12 +142,26 @@ Result<long> winhttp_stream(const Request& r, std::uint64_t resume_from, std::ui
     ::WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX,
                           &status, &status_size, WINHTTP_NO_HEADER_INDEX);
     const std::optional<std::uint64_t> content_length = query_content_length(req.h);
+    const std::optional<std::uint64_t> range_total =
+        (status == 206) ? query_content_range_total(req.h) : std::nullopt;
+    std::uint64_t response_total = 0;
+    if (status == 206) {
+        if (range_total) response_total = *range_total;
+        else if (content_length) response_total = resume_from + *content_length;
+    } else if (status == 200) {
+        if (content_length) response_total = *content_length;
+    }
     // When server ignores Range and returns 200, full `limit` bytes are allowed;
     // when server honors Range (206), only `limit - resume_from` bytes remain.
     const std::uint64_t effective_limit =
         (limit == 0) ? 0 : (status == 206 && resume_from < limit ? limit - resume_from : limit);
     if (effective_limit != 0 && content_length && *content_length > effective_limit) {
         return fail(Errc::limit_exceeded, "response Content-Length exceeds declared size");
+    }
+    if (status == 200 || status == 206) {
+        // Notify caller immediately on headers so Range-ignore (200) resets and
+        // Content-Length discovery occur before the first body read finishes.
+        DIST_TRY(on_chunk(std::span<const std::byte>{}, static_cast<long>(status), response_total));
     }
     std::vector<std::byte> buf(65536);
     std::uint64_t received = 0;
@@ -146,7 +181,7 @@ Result<long> winhttp_stream(const Request& r, std::uint64_t resume_from, std::ui
         if (effective_limit != 0 && received + got > effective_limit) {
             return fail(Errc::limit_exceeded, "response exceeds declared size");
         }
-        DIST_TRY(on_chunk(std::span(buf).first(got), static_cast<long>(status)));
+        DIST_TRY(on_chunk(std::span(buf).first(got), static_cast<long>(status), response_total));
         received += got;
     }
     if ((status == 200 || status == 206) && content_length && received < *content_length) {

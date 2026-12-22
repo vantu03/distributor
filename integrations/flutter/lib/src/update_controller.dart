@@ -25,8 +25,9 @@ final class DesktopUpdateController extends ChangeNotifier {
   DistributorUpdateInfo? get availableUpdate => _update;
   bool get hasUpdate => _update?.hasUpdate ?? false;
   bool get inAppInstallSupported => _update?.inAppInstallSupported ?? false;
-  bool get usingDelta => _update?.usingDelta ?? false;
+  bool get usingDelta => _progress?.usingDelta ?? _update?.usingDelta ?? false;
   DownloadProgress? get progress => _progress;
+  DownloadStage? get downloadStage => _progress?.stage;
   DistributorException? get lastError => _error;
   DistributorInstallInfo get installInfo => _client.getInstallInfo();
   String get cliName => installInfo.cliName;
@@ -94,7 +95,7 @@ final class DesktopUpdateController extends ChangeNotifier {
       );
       return false;
     }
-    _progress = const DownloadProgress(received: 0, total: 0);
+    _progress = null;
     _setState(UpdatePhase.downloading, error: null);
     final completer = Completer<bool>();
     _downloadCompleter = completer;

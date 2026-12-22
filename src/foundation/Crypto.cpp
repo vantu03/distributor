@@ -128,15 +128,26 @@ Sha256Digest sha256(std::string_view data) noexcept {
 }
 
 Result<Sha256Digest> sha256_file(const std::filesystem::path& path) {
+    return sha256_file(path, nullptr, CancelToken{});
+}
+
+Result<Sha256Digest> sha256_file(const std::filesystem::path& path, const ProgressFn& progress,
+                                 const CancelToken& cancel) {
     DIST_ASSIGN(fs::File file, fs::File::open(path, fs::File::Mode::read));
+    DIST_ASSIGN(const std::uint64_t total, file.size());
     Sha256 h;
     std::vector<std::byte> buffer(1u << 20);
+    std::uint64_t done = 0;
+    if (progress) progress(0, total);
     for (;;) {
+        DIST_TRY(cancel.check());
         DIST_ASSIGN(const std::size_t n, file.read(buffer));
         if (n == 0) {
             break;
         }
         h.update(std::span(buffer).first(n));
+        done += n;
+        if (progress) progress(done, total);
     }
     return h.finish();
 }

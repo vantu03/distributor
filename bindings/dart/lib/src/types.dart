@@ -146,13 +146,72 @@ final class DistributorUpdateInfo {
   bool get hasUpdate => available;
 }
 
+/// Real lifecycle stage emitted by Distributor Core during download/staging.
+enum DownloadStage {
+  downloading,
+  verifying,
+  applyingDelta,
+  fallingBackToFull,
+  extracting,
+  completed,
+}
+
+/// Typed download and staging progress snapshot emitted directly by Distributor
+/// Core (C++). Applications should render/format these values directly without
+/// recomputing speed, ETA, or guessing stages in Dart/Flutter.
 final class DownloadProgress {
-  const DownloadProgress({required this.received, required this.total});
+  const DownloadProgress({
+    required this.receivedBytes,
+    required this.totalBytes,
+    this.resumedBytes = 0,
+    this.bytesPerSecond = 0.0,
+    this.elapsed = Duration.zero,
+    this.remainingSeconds,
+    this.stage = DownloadStage.downloading,
+    this.usingDelta = false,
+  });
 
-  final int received;
-  final int total;
+  /// Current bytes of the active package/stage.
+  final int receivedBytes;
 
-  double get fraction => total > 0 ? (received / total).clamp(0.0, 1.0) : 0.0;
+  /// Total bytes if known, or `0` when Content-Length is unknown.
+  final int totalBytes;
+
+  /// Bytes already present on disk before resuming an HTTP download.
+  final int resumedBytes;
+
+  /// Smoothed active download rate in bytes/second (excludes [resumedBytes]).
+  /// `0.0` when unavailable, stalled, or outside [DownloadStage.downloading].
+  final double bytesPerSecond;
+
+  /// Monotonic elapsed duration since the update operation began.
+  final Duration elapsed;
+
+  /// Estimated remaining time in seconds during [DownloadStage.downloading], or
+  /// `null` when unavailable (unknown total, insufficient samples, zero speed,
+  /// or non-downloading stage).
+  final double? remainingSeconds;
+
+  /// Current lifecycle stage reported by Distributor Core.
+  final DownloadStage stage;
+
+  /// `true` while using a `.distdelta` patch; `false` when using a full
+  /// `.distpkg` (including after falling back from a failed delta).
+  final bool usingDelta;
+
+  /// Backwards-compatible aliases for [receivedBytes] and [totalBytes].
+  int get received => receivedBytes;
+  int get total => totalBytes;
+
+  /// `true` when [totalBytes] is unknown (`0`) and the operation has not yet
+  /// reached [DownloadStage.completed].
+  bool get isIndeterminate =>
+      totalBytes == 0 && stage != DownloadStage.completed;
+
+  double get fraction => stage == DownloadStage.completed
+      ? 1.0
+      : (totalBytes > 0 ? (receivedBytes / totalBytes).clamp(0.0, 1.0) : 0.0);
+
   int get percent => (fraction * 100).round();
 }
 

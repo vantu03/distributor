@@ -3,6 +3,13 @@ distributor_add_test(NAME fuzz_parsers SOURCES FuzzParserTests.cpp LIBS Distribu
 distributor_add_test(NAME package SOURCES PackageTests.cpp LIBS Distributor::Package LABELS "unit;security")
 distributor_add_test(NAME metadata SOURCES MetadataTests.cpp LIBS Distributor::Package LABELS "unit;security")
 distributor_add_test(NAME state SOURCES StateTests.cpp LIBS Distributor::Core LABELS "unit;reliability")
+distributor_add_test(NAME progress SOURCES ProgressTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "unit;abi;integration")
+set_target_properties(distributor_test_progress PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+if(WIN32)
+    target_link_libraries(distributor_test_progress PRIVATE ws2_32)
+    set_tests_properties(distributor.progress PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+endif()
 distributor_add_test(NAME c_api SOURCES CApiTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "abi;integration")
 set_target_properties(distributor_test_c_api PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
 if(WIN32)

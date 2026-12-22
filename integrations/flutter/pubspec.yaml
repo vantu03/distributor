@@ -1,9 +1,9 @@
 name: distributor_flutter
 description: >-
-  Headless native app updater and cross-platform distribution SDK for Flutter
-  (Windows, macOS, Linux in-app updates & rollback; check-only on iOS, Android,
-  Web).
-version: 1.0.6
+  Native app updater & packager for Flutter with self-managed UI: bring your
+  own UI for in-app desktop updates, deltas & rollback; check-only on iOS,
+  Android, and Web.
+version: 1.0.7
 repository: https://github.com/vantu03/distributor
 
 executables:
@@ -15,6 +15,14 @@ topics:
   - desktop
   - ffi
   - native-assets
+
+screenshots:
+  - description: 'Self-managed Cupertino update UI driven by Distributor Core progress (delta download, verify, patch, manual restart)'
+    path: doc/assets/preview_delta_update_light.webp
+  - description: 'Dark Cupertino UI showing HTTP Range resume and automatic delta-to-full package fallback'
+    path: doc/assets/preview_resume_fallback_dark.webp
+  - description: 'Check-only mode on iOS, Android, Web, and Store builds with zero forced redirects'
+    path: doc/assets/preview_check_only_light.webp
 
 platforms:
   android:

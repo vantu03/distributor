@@ -383,14 +383,14 @@ void main() {
         'run',
         'distributor:distributor',
         '--version',
-      ], workingDirectory: pkgDir);
+      ], workingDirectory: pkgDir, runInShell: Platform.isWindows);
       expect(
         versionResult.exitCode,
         equals(0),
         reason:
             'stderr: ${versionResult.stderr}\nstdout: ${versionResult.stdout}',
       );
-      expect(versionResult.stdout.toString().trim(), contains('1.0.6'));
+      expect(versionResult.stdout.toString().trim(), contains('1.0.7'));
 
       final cfgPath = p.join(tmp.path, 'distributor.yaml');
       final initResult = await Process.run('dart', [
@@ -404,7 +404,7 @@ void main() {
         '--config',
         cfgPath,
         '--json',
-      ], workingDirectory: pkgDir);
+      ], workingDirectory: pkgDir, runInShell: Platform.isWindows);
       expect(
         initResult.exitCode,
         equals(0),
@@ -415,15 +415,18 @@ void main() {
           jsonDecode(initResult.stdout.toString()) as Map<String, Object?>;
       expect(parsedInit['status'], equals('ok'));
       expect(
-        (parsedInit['result']! as Map<String, Object?>)['config'],
-        equals(cfgPath),
+        p.equals(
+          (parsedInit['result']! as Map<String, Object?>)['config']! as String,
+          cfgPath,
+        ),
+        isTrue,
       );
 
       final badCmd = await Process.run('dart', [
         'run',
         'distributor:distributor',
         'nonexistent-command',
-      ], workingDirectory: pkgDir);
+      ], workingDirectory: pkgDir, runInShell: Platform.isWindows);
       expect(badCmd.exitCode, isNonZero);
     });
   });
