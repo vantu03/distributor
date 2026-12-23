@@ -2,6 +2,7 @@
 // In-application update client: check, download, verify, stage, apply.
 #pragma once
 
+#include "core/Events.hpp"
 #include "core/ProgressTracker.hpp"
 #include "core/State.hpp"
 #include "foundation/Http.hpp"
@@ -22,6 +23,7 @@ struct ClientOptions {
     std::optional<std::string> channel;       // override the installed channel
     bool allow_insecure_http = false;         // plain http:// to non-loopback hosts
     std::shared_ptr<Logger> logger;
+    UpdateEventFn event_sink;                 // optional structured lifecycle event sink
     // Optional check-only / custom-backend mode fields when running without a Distributor installation:
     std::optional<std::string> app_id;
     std::optional<std::string> current_version;
@@ -94,6 +96,7 @@ struct InstallInfo {
     bool auto_update = false;
     std::string cli_name;     // optional installed CLI command name (empty if none)
     std::string cli_bin_dir;  // optional <install_root>/bin directory containing the CLI shim
+    std::vector<std::string> url_schemes;  // registered custom URL schemes (empty if none)
 };
 
 struct UpdateInfo {
@@ -128,6 +131,48 @@ struct UninstallCallOptions {
     std::chrono::seconds exit_timeout{120};
 };
 
+// Bitmask of blocking issues reported by UpdateClient::preflight().
+// Values are mirrored verbatim by DISTRIBUTOR_PREFLIGHT_* in distributor.h.
+namespace preflight_issue {
+inline constexpr std::uint32_t none = 0;
+inline constexpr std::uint32_t unsupported_install = 1u << 0;
+inline constexpr std::uint32_t insufficient_disk_space = 1u << 1;
+inline constexpr std::uint32_t staging_not_writable = 1u << 2;
+inline constexpr std::uint32_t install_not_writable = 1u << 3;
+inline constexpr std::uint32_t read_only_filesystem = 1u << 4;
+inline constexpr std::uint32_t update_in_progress = 1u << 5;
+inline constexpr std::uint32_t incompatible_arch = 1u << 6;
+inline constexpr std::uint32_t already_installed = 1u << 7;
+}  // namespace preflight_issue
+
+struct PreflightOptions {
+    // Optional explicit minimum free bytes required (0 = derive from update
+    // metadata, accounting for unpacked staging and any existing .partial file).
+    std::uint64_t required_bytes_override = 0;
+    // Optional additional safety headroom added on top of the required estimate.
+    std::uint64_t extra_margin_bytes = 0;
+};
+
+struct PreflightResult {
+    bool ok = false;
+    bool disk_space_ok = false;
+    bool writable = false;
+    bool staging_writable = false;
+    bool install_writable = false;
+    bool requires_elevation = false;
+    bool read_only_filesystem = false;
+    bool update_in_progress = false;
+    std::uint32_t issues = preflight_issue::none;
+    std::uint64_t required_bytes = 0;
+    std::uint64_t available_bytes = 0;
+    std::uint64_t shortfall_bytes = 0;
+    std::uint64_t staging_available_bytes = 0;
+    std::uint64_t install_available_bytes = 0;
+    std::string staging_path;
+    std::string install_path;
+    std::string message;
+};
+
 class UpdateClient {
 public:
     [[nodiscard]] static Result<std::unique_ptr<UpdateClient>> open(const ClientOptions& options);
@@ -138,6 +183,17 @@ public:
     // Evaluates release parameters fetched by the calling app from its own API
     // (without requiring Distributor's manifest.json / release.<ch>.json).
     [[nodiscard]] Result<UpdateInfo> evaluate_remote_release(const RemoteReleaseInput& input);
+    // Verifies disk space, write permissions, read-only mounts, elevation
+    // capability, and update lock state prior to downloading an update.
+    [[nodiscard]] Result<PreflightResult> preflight(const UpdateInfo* update,
+                                                    const PreflightOptions& options = {}) const;
+    [[nodiscard]] Result<PreflightResult> preflight(const PreflightOptions& options = {}) const {
+        return preflight(nullptr, options);
+    }
+    [[nodiscard]] Result<PreflightResult> preflight(const UpdateInfo& update,
+                                                    const PreflightOptions& options = {}) const {
+        return preflight(&update, options);
+    }
     // Downloads (resumable), verifies and stages `update`; afterwards the
     // update is "pending" and is activated by apply() or the next launch.
     [[nodiscard]] Result<> download(const UpdateInfo& update, const UpdateProgressFn& progress,
@@ -155,6 +211,8 @@ public:
     [[nodiscard]] Result<> set_auto_update(bool enabled);
     // Isolated user data / config / cache directories guaranteed outside install_root.
     [[nodiscard]] Result<UserPaths> user_paths() const;
+    // Replaces the structured lifecycle event sink (thread-safe).
+    void set_event_sink(UpdateEventFn sink);
     [[nodiscard]] const Layout& layout() const noexcept { return layout_; }
 
 private:
@@ -167,7 +225,15 @@ private:
           synthetic_state_(std::move(synthetic_state)),
           bundled_updater_(std::move(bundled_updater)),
           bundled_root_json_(std::move(bundled_root_json)) {}
+    Result<UpdateInfo> check_impl(const CheckOptions& options, const CancelToken& cancel);
+    Result<UpdateInfo> evaluate_remote_release_impl(const RemoteReleaseInput& input);
+    Result<> download_impl(const UpdateInfo& update, const UpdateProgressFn& progress, const CancelToken& cancel,
+                           std::chrono::steady_clock::time_point started_at);
+    Result<> apply_impl(const ApplyOptions& options, std::string& out_target_version, std::string& out_from_version);
+    Result<PreflightResult> preflight_impl(const UpdateInfo* update, const PreflightOptions& options,
+                                           bool check_lock) const;
     Result<InstallState> current_state() const;
+    void emit_event(UpdateEvent ev) const;
     Result<package::Root> resolve_trust_root(const InstallState& s) const;
     std::vector<std::pair<std::string, std::string>> merge_headers(
         const std::optional<std::string>& auth_token,
@@ -190,6 +256,7 @@ private:
     std::optional<stdfs::path> bundled_updater_;
     std::optional<stdfs::path> bundled_root_json_;
     mutable std::mutex mutex_;
+    mutable std::mutex event_mutex_;
 };
 
 // Base directory URL of a repository given either the base itself or a URL

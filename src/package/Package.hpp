@@ -47,6 +47,7 @@ struct Manifest {
     std::string entry;  // main executable, relative to the package root
     std::int64_t created = 0;
     std::vector<FileEntry> files;
+    std::vector<std::string> url_schemes;  // optional custom URL schemes (RFC 3986, lowercase)
 
     [[nodiscard]] std::uint64_t total_bytes() const noexcept;
 };
@@ -70,6 +71,7 @@ struct PackOptions {
     ZstdOptions zstd;
     std::int64_t mtime = 0;  // SOURCE_DATE_EPOCH-style fixed timestamp
     ProgressFn progress;
+    std::vector<std::string> url_schemes;
 };
 
 struct PackResult {

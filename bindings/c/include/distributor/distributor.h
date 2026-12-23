@@ -87,7 +87,8 @@ enum {
     DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA = 2,
     DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL = 3,
     DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING = 4,
-    DISTRIBUTOR_PROGRESS_STAGE_COMPLETED = 5
+    DISTRIBUTOR_PROGRESS_STAGE_COMPLETED = 5,
+    DISTRIBUTOR_PROGRESS_STAGE_PAUSED = 6
 };
 
 /* Capability bits returned by distributor_capabilities(). */
@@ -211,6 +212,7 @@ typedef struct distributor_install_info {
     int32_t auto_update;     /* 0 (OFF) by default; callers decide when to check/update */
     char* cli_name;          /* optional installed CLI command name (empty if none) */
     char* cli_bin_dir;       /* optional <install_root>/bin directory containing CLI shim (empty if none) */
+    char* url_schemes;       /* optional comma-separated custom URL schemes (empty if none) */
 } distributor_install_info;
 
 typedef struct distributor_update_info {
@@ -247,6 +249,92 @@ typedef struct distributor_apply_options {
     size_t restart_arg_count;
     uint32_t exit_timeout_seconds;   /* 0: default (120 s); the app is never killed */
 } distributor_apply_options;
+
+/* Preflight issue bitmask flags returned in distributor_preflight_result.issues. */
+enum {
+    DISTRIBUTOR_PREFLIGHT_OK = 0u,
+    DISTRIBUTOR_PREFLIGHT_UNSUPPORTED_INSTALL = 1u << 0,
+    DISTRIBUTOR_PREFLIGHT_INSUFFICIENT_DISK_SPACE = 1u << 1,
+    DISTRIBUTOR_PREFLIGHT_STAGING_NOT_WRITABLE = 1u << 2,
+    DISTRIBUTOR_PREFLIGHT_INSTALL_NOT_WRITABLE = 1u << 3,
+    DISTRIBUTOR_PREFLIGHT_READ_ONLY_FILESYSTEM = 1u << 4,
+    DISTRIBUTOR_PREFLIGHT_UPDATE_IN_PROGRESS = 1u << 5,
+    DISTRIBUTOR_PREFLIGHT_INCOMPATIBLE_ARCH = 1u << 6,
+    DISTRIBUTOR_PREFLIGHT_ALREADY_INSTALLED = 1u << 7
+};
+
+typedef struct distributor_preflight_options {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t required_bytes;     /* 0: derive from last checked update (if any) */
+    uint64_t extra_margin_bytes; /* optional extra free-space headroom */
+} distributor_preflight_options;
+
+typedef struct distributor_preflight_result {
+    uint32_t struct_size;
+    int32_t ok;                      /* 1 when all preflight checks pass */
+    int32_t disk_space_ok;           /* 1 when available_bytes >= required_bytes */
+    int32_t writable;                /* 1 when staging is writable and install is writable or elevatable */
+    int32_t staging_writable;        /* 1 when staging/cache directory is directly writable */
+    int32_t install_writable;        /* 1 when installation directory is directly writable */
+    int32_t requires_elevation;      /* 1 when OS admin prompt (osascript/pkexec) is needed on apply */
+    int32_t read_only_filesystem;    /* 1 when staging or installation mount is read-only */
+    int32_t update_in_progress;      /* 1 when another process holds update.lock */
+    uint32_t issues;                 /* bitmask of DISTRIBUTOR_PREFLIGHT_* */
+    uint64_t required_bytes;         /* estimated minimum bytes required on limiting volume */
+    uint64_t available_bytes;        /* free bytes available to current user on limiting volume */
+    uint64_t shortfall_bytes;        /* max(0, required_bytes - available_bytes) */
+    uint64_t staging_available_bytes;
+    uint64_t install_available_bytes;
+    char* staging_path;              /* UTF-8 staging directory checked; freed by *_free */
+    char* install_path;              /* UTF-8 installation target checked; freed by *_free */
+    char* message;                   /* human-readable summary; freed by *_free */
+} distributor_preflight_result;
+
+/* Structured update lifecycle & diagnostic event types. */
+enum {
+    DISTRIBUTOR_EVENT_CHECK_STARTED = 1,
+    DISTRIBUTOR_EVENT_CHECK_COMPLETED = 2,
+    DISTRIBUTOR_EVENT_CHECK_FAILED = 3,
+    DISTRIBUTOR_EVENT_PREFLIGHT_COMPLETED = 4,
+    DISTRIBUTOR_EVENT_PREFLIGHT_FAILED = 5,
+    DISTRIBUTOR_EVENT_DOWNLOAD_STARTED = 6,
+    DISTRIBUTOR_EVENT_DOWNLOAD_RETRY = 7,
+    DISTRIBUTOR_EVENT_DOWNLOAD_COMPLETED = 8,
+    DISTRIBUTOR_EVENT_DOWNLOAD_FAILED = 9,
+    DISTRIBUTOR_EVENT_DOWNLOAD_CANCELLED = 10,
+    DISTRIBUTOR_EVENT_VERIFY_STARTED = 11,
+    DISTRIBUTOR_EVENT_VERIFY_FAILED = 12,
+    DISTRIBUTOR_EVENT_DELTA_FALLBACK = 13,
+    DISTRIBUTOR_EVENT_STAGE_STARTED = 14,
+    DISTRIBUTOR_EVENT_STAGE_COMPLETED = 15,
+    DISTRIBUTOR_EVENT_APPLY_STARTED = 16,
+    DISTRIBUTOR_EVENT_APPLY_FAILED = 17,
+    DISTRIBUTOR_EVENT_HEALTHY_MARKED = 18,
+    DISTRIBUTOR_EVENT_ROLLBACK_TRIGGERED = 19,
+    DISTRIBUTOR_EVENT_ROOT_ROTATED = 20,
+    DISTRIBUTOR_EVENT_DOWNLOAD_PAUSED = 21,
+    DISTRIBUTOR_EVENT_DOWNLOAD_RESUMED = 22
+};
+
+typedef struct distributor_event {
+    uint32_t struct_size;
+    int32_t type;              /* DISTRIBUTOR_EVENT_* */
+    int32_t error_code;        /* distributor_status (DISTRIBUTOR_OK on success) */
+    int32_t using_delta;       /* 1 if event pertains to a .distdelta, 0 otherwise */
+    int32_t attempt;           /* 1-based attempt number for retries, 0 otherwise */
+    uint32_t reserved;
+    int64_t timestamp_unix_ms; /* wall-clock UTC ms when the event occurred */
+    int64_t native_error;      /* OS errno / GetLastError / HTTP status code, 0 if none */
+    uint64_t duration_ms;      /* elapsed operation duration in ms, 0 if N/A */
+    uint64_t bytes;            /* stage bytes (transferred, available disk, etc.) */
+    uint64_t total_bytes;      /* expected or required bytes, 0 if unknown/N/A */
+    char* version;             /* target or active version; freed by distributor_event_free */
+    char* from_version;        /* source or previous version; freed by distributor_event_free */
+    char* message;             /* human-readable diagnostic summary; freed by distributor_event_free */
+} distributor_event;
+
+typedef void (*distributor_event_fn)(void* user_data, const distributor_event* event);
 
 /* --- Library ------------------------------------------------------------ */
 
@@ -298,6 +386,18 @@ DISTRIBUTOR_API distributor_status distributor_evaluate_update(distributor_conte
 DISTRIBUTOR_API distributor_status distributor_get_update_info(distributor_context* context,
                                                                distributor_update_info* out_info);
 
+/* Preflight check: verifies available disk space, write permissions, read-only
+ * mounts, elevation capability, and update lock state prior to downloading.
+ * Uses the last checked/evaluated update if available (unless options->required_bytes
+ * overrides the space requirement). Returns DISTRIBUTOR_OK whenever the check
+ * completes, even if out_result->ok == 0. */
+DISTRIBUTOR_API void distributor_preflight_options_init(distributor_preflight_options* options);
+DISTRIBUTOR_API void distributor_preflight_result_init(distributor_preflight_result* result);
+DISTRIBUTOR_API void distributor_preflight_result_free(distributor_preflight_result* result);
+DISTRIBUTOR_API distributor_status distributor_preflight(distributor_context* context,
+                                                         const distributor_preflight_options* options,
+                                                         distributor_preflight_result* out_result);
+
 /* Blocking download + verification + staging of the last checked update. */
 DISTRIBUTOR_API distributor_status distributor_download(distributor_context* context, distributor_progress_fn progress,
                                                         void* user_data);
@@ -328,6 +428,13 @@ DISTRIBUTOR_API distributor_status distributor_download_async_ex(distributor_con
  * distributor_progress_info_init(). */
 DISTRIBUTOR_API int32_t distributor_operation_pop_progress(distributor_operation* operation,
                                                            distributor_progress_info* out_info);
+/* Thread-safe pause/resume for an active async download operation.
+ * Pause flushes and closes the .partial file and releases the network
+ * connection cleanly; resume continues via HTTP Range from the exact saved
+ * byte offset (or restarts cleanly from 0 if the server ignores Range). */
+DISTRIBUTOR_API distributor_status distributor_operation_pause(distributor_operation* operation);
+DISTRIBUTOR_API distributor_status distributor_operation_resume(distributor_operation* operation);
+DISTRIBUTOR_API int32_t distributor_operation_is_paused(distributor_operation* operation);
 /* Thread-safe; may be called from callbacks. */
 DISTRIBUTOR_API void distributor_operation_cancel(distributor_operation* operation);
 /* Blocks until the operation has finished and returns its status. */
@@ -377,6 +484,21 @@ DISTRIBUTOR_API distributor_status distributor_uninstall(distributor_context* co
  * length (> 0) if a log was popped, or 0 if the queue is empty. */
 DISTRIBUTOR_API size_t distributor_pop_log(distributor_context* context, int32_t* out_level, char* buffer,
                                            size_t capacity);
+
+/* --- Structured Update Events (for analytics, Sentry & UI telemetry) ---- */
+/* Static event type name (e.g. "delta_fallback", "download_retry"), never freed. */
+DISTRIBUTOR_API const char* distributor_event_type_name(int32_t event_type);
+DISTRIBUTOR_API void distributor_event_init(distributor_event* event);
+DISTRIBUTOR_API void distributor_event_free(distributor_event* event);
+/* Pops the oldest buffered structured event from context's thread-safe FIFO
+ * queue into out_event (caller must initialise struct_size via
+ * distributor_event_init and release strings via distributor_event_free).
+ * Returns 1 if an event was popped, 0 if the queue is empty. */
+DISTRIBUTOR_API int32_t distributor_pop_event(distributor_context* context, distributor_event* out_event);
+/* Registers (or clears when callback == NULL) an optional push listener invoked
+ * whenever Core emits a structured event (in addition to FIFO buffering). */
+DISTRIBUTOR_API distributor_status distributor_set_event_callback(distributor_context* context,
+                                                                  distributor_event_fn callback, void* user_data);
 
 #ifdef __cplusplus
 }

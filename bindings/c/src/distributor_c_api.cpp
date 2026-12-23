@@ -70,6 +70,7 @@ struct OperationState {
     CancelToken cancel;
     std::mutex mutex;
     std::condition_variable cv;
+    bool pausable = false;
     bool done = false;
     distributor_status status = DISTRIBUTOR_OK;
     std::string error_message;
@@ -97,6 +98,10 @@ struct distributor_context {
     std::shared_ptr<OperationState> active;  // at most one running operation
     std::mutex log_mutex;
     std::deque<std::pair<int32_t, std::string>> log_queue;
+    std::mutex event_mutex;
+    std::deque<core::UpdateEvent> event_queue;
+    distributor_event_fn event_callback = nullptr;
+    void* event_user_data = nullptr;
 };
 
 struct distributor_operation {
@@ -352,6 +357,37 @@ distributor_status distributor_context_create(const distributor_context_options*
         if (o.channel != nullptr) co.channel = o.channel;
         co.allow_insecure_http = o.allow_insecure_http != 0;
         co.logger = ctx->logger;
+        co.event_sink = [raw_ctx](const core::UpdateEvent& ev) {
+            distributor_event_fn ecb = nullptr;
+            void* euser = nullptr;
+            {
+                const std::scoped_lock lk(raw_ctx->event_mutex);
+                constexpr std::size_t kMaxBufferedEvents = 256;
+                if (raw_ctx->event_queue.size() >= kMaxBufferedEvents) {
+                    raw_ctx->event_queue.pop_front();
+                }
+                raw_ctx->event_queue.push_back(ev);
+                ecb = raw_ctx->event_callback;
+                euser = raw_ctx->event_user_data;
+            }
+            if (ecb != nullptr) {
+                distributor_event c_ev{};
+                c_ev.struct_size = sizeof(c_ev);
+                c_ev.type = static_cast<int32_t>(ev.type);
+                c_ev.error_code = static_cast<int32_t>(ev.error_code);
+                c_ev.using_delta = ev.using_delta ? 1 : 0;
+                c_ev.attempt = ev.attempt;
+                c_ev.timestamp_unix_ms = ev.timestamp_unix_ms;
+                c_ev.native_error = ev.native_error;
+                c_ev.duration_ms = ev.duration_ms;
+                c_ev.bytes = ev.bytes;
+                c_ev.total_bytes = ev.total_bytes;
+                c_ev.version = const_cast<char*>(ev.version.c_str());
+                c_ev.from_version = const_cast<char*>(ev.from_version.c_str());
+                c_ev.message = const_cast<char*>(ev.message.c_str());
+                ecb(euser, &c_ev);
+            }
+        };
         if (o.app_id != nullptr) co.app_id = o.app_id;
         if (o.current_version != nullptr) co.current_version = o.current_version;
         if (o.trusted_root_metadata != nullptr) co.trusted_root_metadata = o.trusted_root_metadata;
@@ -388,6 +424,11 @@ void distributor_context_destroy(distributor_context* context) {
         if (active) {
             active->cancel.cancel();
             active->join();
+        }
+        {
+            const std::scoped_lock lk(context->event_mutex);
+            context->event_callback = nullptr;
+            context->event_user_data = nullptr;
         }
     } catch (...) {
     }
@@ -434,6 +475,9 @@ distributor_status distributor_get_install_info(distributor_context* context, di
         if (caller >= offsetof(distributor_install_info, cli_bin_dir) + sizeof(tmp.cli_bin_dir)) {
             tmp.cli_bin_dir = dup(info->cli_bin_dir);
         }
+        if (caller >= offsetof(distributor_install_info, url_schemes) + sizeof(tmp.url_schemes)) {
+            tmp.url_schemes = dup(package::join_url_schemes(info->url_schemes));
+        }
         std::memcpy(out, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
         out->struct_size = caller;
         return DISTRIBUTOR_OK;
@@ -459,6 +503,10 @@ void distributor_install_info_free(distributor_install_info* info) {
     if (info->struct_size >= offsetof(distributor_install_info, cli_bin_dir) + sizeof(info->cli_bin_dir)) {
         std::free(info->cli_bin_dir);
         info->cli_bin_dir = nullptr;
+    }
+    if (info->struct_size >= offsetof(distributor_install_info, url_schemes) + sizeof(info->url_schemes)) {
+        std::free(info->url_schemes);
+        info->url_schemes = nullptr;
     }
 }
 
@@ -647,10 +695,33 @@ distributor_status distributor_check_async_with_options(distributor_context* con
 distributor_status distributor_download_async(distributor_context* context, distributor_progress_fn progress,
                                               distributor_complete_fn on_complete, void* user_data,
                                               distributor_operation** out_operation) {
-    return start_async(context, on_complete, user_data, out_operation,
-                       [progress, user_data](distributor_context* ctx, const CancelToken& cancel) {
-                           return do_download_impl(ctx, nullptr, nullptr, progress, user_data, cancel);
-                       });
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || out_operation == nullptr) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        *out_operation = nullptr;
+        auto op = reserve(context);
+        if (!op) return set_error(op.error());
+        (*op)->pausable = true;
+        auto handle = std::make_unique<distributor_operation>();
+        handle->state = *op;
+        std::shared_ptr<OperationState> state = *op;
+        state->thread = std::thread([context, state, progress, on_complete, user_data]() noexcept {
+            distributor_status st = DISTRIBUTOR_OK;
+            std::string message;
+            try {
+                st = do_download_impl(context, nullptr, nullptr, progress, user_data, state->cancel);
+                if (st != DISTRIBUTOR_OK) message = t_last_error;
+            } catch (...) {
+                st = DISTRIBUTOR_E_INTERNAL;
+                message = "unknown internal error";
+            }
+            finish(state, st, message);
+            if (on_complete != nullptr) on_complete(user_data, st, st == DISTRIBUTOR_OK ? nullptr : message.c_str());
+        });
+        *out_operation = handle.release();
+        return DISTRIBUTOR_OK;
+    });
 }
 
 distributor_status distributor_download_async_ex(distributor_context* context, distributor_progress_ex_fn progress,
@@ -663,6 +734,7 @@ distributor_status distributor_download_async_ex(distributor_context* context, d
         *out_operation = nullptr;
         auto op = reserve(context);
         if (!op) return set_error(op.error());
+        (*op)->pausable = true;
         auto handle = std::make_unique<distributor_operation>();
         handle->state = *op;
         std::shared_ptr<OperationState> state = *op;
@@ -702,6 +774,56 @@ int32_t distributor_operation_pop_progress(distributor_operation* operation, dis
     return 1;
 }
 
+distributor_status distributor_operation_pause(distributor_operation* operation) {
+    return guarded([&]() -> distributor_status {
+        if (operation == nullptr || !operation->state) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "operation is NULL");
+        }
+        auto& st = *operation->state;
+        {
+            const std::scoped_lock lock(st.mutex);
+            if (!st.pausable) {
+                return set_error(DISTRIBUTOR_E_UNSUPPORTED, "operation does not support pause/resume");
+            }
+            if (st.done || st.cancel.cancelled()) {
+                return set_error(DISTRIBUTOR_E_STATE, "operation is no longer active");
+            }
+        }
+        st.cancel.pause();
+        return DISTRIBUTOR_OK;
+    });
+}
+
+distributor_status distributor_operation_resume(distributor_operation* operation) {
+    return guarded([&]() -> distributor_status {
+        if (operation == nullptr || !operation->state) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "operation is NULL");
+        }
+        auto& st = *operation->state;
+        {
+            const std::scoped_lock lock(st.mutex);
+            if (!st.pausable) {
+                return set_error(DISTRIBUTOR_E_UNSUPPORTED, "operation does not support pause/resume");
+            }
+            if (st.done || st.cancel.cancelled()) {
+                return set_error(DISTRIBUTOR_E_STATE, "operation is no longer active");
+            }
+        }
+        st.cancel.resume();
+        return DISTRIBUTOR_OK;
+    });
+}
+
+int32_t distributor_operation_is_paused(distributor_operation* operation) {
+    if (operation == nullptr || !operation->state) return 0;
+    auto& st = *operation->state;
+    {
+        const std::scoped_lock lock(st.mutex);
+        if (st.done) return 0;
+    }
+    return st.cancel.paused() ? 1 : 0;
+}
+
 void distributor_operation_cancel(distributor_operation* operation) {
     if (operation != nullptr && operation->state) operation->state->cancel.cancel();
 }
@@ -731,7 +853,12 @@ size_t distributor_operation_error(distributor_operation* operation, char* buffe
 void distributor_operation_destroy(distributor_operation* operation) {
     if (operation == nullptr) return;
     try {
-        if (operation->state) operation->state->join();
+        if (operation->state) {
+            if (operation->state->cancel.paused()) {
+                operation->state->cancel.cancel();
+            }
+            operation->state->join();
+        }
     } catch (...) {
     }
     delete operation;
@@ -866,6 +993,87 @@ void distributor_uninstall_options_init(distributor_uninstall_options* options) 
     options->remove_desktop_integration = 1;
 }
 
+void distributor_preflight_options_init(distributor_preflight_options* options) {
+    if (options == nullptr) return;
+    *options = distributor_preflight_options{};
+    options->struct_size = sizeof(*options);
+}
+
+void distributor_preflight_result_init(distributor_preflight_result* result) {
+    if (result == nullptr) return;
+    *result = distributor_preflight_result{};
+    result->struct_size = sizeof(*result);
+}
+
+void distributor_preflight_result_free(distributor_preflight_result* result) {
+    if (result == nullptr) return;
+    std::free(result->staging_path);
+    std::free(result->install_path);
+    std::free(result->message);
+    result->staging_path = result->install_path = result->message = nullptr;
+}
+
+distributor_status distributor_preflight(distributor_context* context,
+                                         const distributor_preflight_options* options,
+                                         distributor_preflight_result* out_result) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr || out_result == nullptr ||
+            out_result->struct_size < sizeof(std::uint32_t)) {
+            return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "invalid arguments");
+        }
+        distributor_preflight_options o{};
+        if (options != nullptr) {
+            if (!read_versioned(options, o)) {
+                return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "options.struct_size is not set");
+            }
+        } else {
+            distributor_preflight_options_init(&o);
+        }
+        core::PreflightOptions po;
+        po.required_bytes_override = o.required_bytes;
+        po.extra_margin_bytes = o.extra_margin_bytes;
+
+        std::optional<core::UpdateInfo> last_update;
+        {
+            const std::scoped_lock lock(context->mutex);
+            last_update = context->last_check;
+        }
+        const core::UpdateInfo* update_ptr = (last_update && last_update->available) ? &(*last_update) : nullptr;
+        auto res = context->client->preflight(update_ptr, po);
+        if (!res) return set_error(res.error());
+
+        const std::uint32_t caller = out_result->struct_size;
+        distributor_preflight_result tmp{};
+        tmp.struct_size = sizeof(tmp);
+        tmp.ok = res->ok ? 1 : 0;
+        tmp.disk_space_ok = res->disk_space_ok ? 1 : 0;
+        tmp.writable = res->writable ? 1 : 0;
+        tmp.staging_writable = res->staging_writable ? 1 : 0;
+        tmp.install_writable = res->install_writable ? 1 : 0;
+        tmp.requires_elevation = res->requires_elevation ? 1 : 0;
+        tmp.read_only_filesystem = res->read_only_filesystem ? 1 : 0;
+        tmp.update_in_progress = res->update_in_progress ? 1 : 0;
+        tmp.issues = res->issues;
+        tmp.required_bytes = res->required_bytes;
+        tmp.available_bytes = res->available_bytes;
+        tmp.shortfall_bytes = res->shortfall_bytes;
+        tmp.staging_available_bytes = res->staging_available_bytes;
+        tmp.install_available_bytes = res->install_available_bytes;
+        if (caller >= offsetof(distributor_preflight_result, staging_path) + sizeof(tmp.staging_path)) {
+            tmp.staging_path = dup(res->staging_path);
+        }
+        if (caller >= offsetof(distributor_preflight_result, install_path) + sizeof(tmp.install_path)) {
+            tmp.install_path = dup(res->install_path);
+        }
+        if (caller >= offsetof(distributor_preflight_result, message) + sizeof(tmp.message)) {
+            tmp.message = dup(res->message);
+        }
+        std::memcpy(out_result, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
+        out_result->struct_size = caller;
+        return DISTRIBUTOR_OK;
+    });
+}
+
 distributor_status distributor_uninstall(distributor_context* context, const distributor_uninstall_options* options) {
     return guarded([&]() -> distributor_status {
         if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
@@ -903,6 +1111,75 @@ size_t distributor_pop_log(distributor_context* context, int32_t* out_level, cha
         buffer[n] = '\0';
     }
     return entry.second.size();
+}
+
+const char* distributor_event_type_name(int32_t event_type) {
+    if (event_type < DISTRIBUTOR_EVENT_CHECK_STARTED || event_type > DISTRIBUTOR_EVENT_DOWNLOAD_RESUMED) {
+        return "unknown";
+    }
+    return core::update_event_type_name(static_cast<core::UpdateEventType>(event_type)).data();
+}
+
+void distributor_event_init(distributor_event* event) {
+    if (event == nullptr) return;
+    *event = distributor_event{};
+    event->struct_size = sizeof(*event);
+}
+
+void distributor_event_free(distributor_event* event) {
+    if (event == nullptr) return;
+    std::free(event->version);
+    std::free(event->from_version);
+    std::free(event->message);
+    event->version = event->from_version = event->message = nullptr;
+}
+
+int32_t distributor_pop_event(distributor_context* context, distributor_event* out_event) {
+    if (context == nullptr || out_event == nullptr || out_event->struct_size < sizeof(std::uint32_t)) {
+        return 0;
+    }
+    core::UpdateEvent ev;
+    {
+        const std::scoped_lock lk(context->event_mutex);
+        if (context->event_queue.empty()) return 0;
+        ev = std::move(context->event_queue.front());
+        context->event_queue.pop_front();
+    }
+    const std::uint32_t caller = out_event->struct_size;
+    distributor_event tmp{};
+    tmp.struct_size = sizeof(tmp);
+    tmp.type = static_cast<int32_t>(ev.type);
+    tmp.error_code = static_cast<int32_t>(ev.error_code);
+    tmp.using_delta = ev.using_delta ? 1 : 0;
+    tmp.attempt = ev.attempt;
+    tmp.timestamp_unix_ms = ev.timestamp_unix_ms;
+    tmp.native_error = ev.native_error;
+    tmp.duration_ms = ev.duration_ms;
+    tmp.bytes = ev.bytes;
+    tmp.total_bytes = ev.total_bytes;
+    if (caller >= offsetof(distributor_event, version) + sizeof(tmp.version)) {
+        tmp.version = dup(ev.version);
+    }
+    if (caller >= offsetof(distributor_event, from_version) + sizeof(tmp.from_version)) {
+        tmp.from_version = dup(ev.from_version);
+    }
+    if (caller >= offsetof(distributor_event, message) + sizeof(tmp.message)) {
+        tmp.message = dup(ev.message);
+    }
+    std::memcpy(out_event, &tmp, std::min<std::size_t>(caller, sizeof(tmp)));
+    out_event->struct_size = caller;
+    return 1;
+}
+
+distributor_status distributor_set_event_callback(distributor_context* context, distributor_event_fn callback,
+                                                  void* user_data) {
+    return guarded([&]() -> distributor_status {
+        if (context == nullptr) return set_error(DISTRIBUTOR_E_INVALID_ARGUMENT, "context is NULL");
+        const std::scoped_lock lk(context->event_mutex);
+        context->event_callback = callback;
+        context->event_user_data = callback != nullptr ? user_data : nullptr;
+        return DISTRIBUTOR_OK;
+    });
 }
 
 }  // extern "C"

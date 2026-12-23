@@ -116,4 +116,31 @@ private:
 [[nodiscard]] Result<> set_permissions(const stdfs::path& path, std::uint32_t mode);
 [[nodiscard]] Result<std::uint32_t> get_permissions(const stdfs::path& path);
 
+struct DiskSpaceInfo {
+    std::uint64_t capacity_bytes = 0;
+    std::uint64_t free_bytes = 0;
+    std::uint64_t available_bytes = 0;  // available to current non-privileged user
+};
+
+struct WriteProbeResult {
+    bool writable = false;
+    bool read_only_filesystem = false;
+    Errc error_code = Errc::ok;
+    std::string detail;
+};
+
+// Queries filesystem capacity and available space for `path` (walking up to the
+// nearest existing ancestor if `path` has not been created yet).
+[[nodiscard]] Result<DiskSpaceInfo> disk_space(const stdfs::path& path);
+
+// Tests whether `dir` (or its nearest existing ancestor if not yet created) is
+// writable by the current user by atomically creating and removing a unique
+// probe file. Also detects read-only mounts (statvfs ST_RDONLY / Windows
+// FILE_READ_ONLY_VOLUME / EROFS / ERROR_WRITE_PROTECT).
+[[nodiscard]] WriteProbeResult probe_directory_writable(const stdfs::path& dir);
+
+// Returns true when `a` and `b` (or their nearest existing ancestors) reside on
+// the same mounted filesystem / volume.
+[[nodiscard]] bool same_filesystem(const stdfs::path& a, const stdfs::path& b) noexcept;
+
 }  // namespace distributor::fs

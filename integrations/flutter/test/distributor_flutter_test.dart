@@ -21,10 +21,10 @@ String? _tryFindMonorepoCli() {
 }
 
 void main() {
-  test('Prebuilt Native Assets loads libdistributor v1.0.7 with matching ABI and capabilities', () {
+  test('Prebuilt Native Assets loads libdistributor v1.0.8 with matching ABI and capabilities', () {
     expect(isDesktopNativeSupported, isTrue);
     expect(abiVersion, equals(1));
-    expect(libraryVersion, equals('1.0.7'));
+    expect(libraryVersion, equals('1.0.8'));
     expect(capabilities.https, isTrue);
     expect(capabilities.selfUpdate, isTrue);
     expect(capabilities.rollback, isTrue);
@@ -477,6 +477,455 @@ package:
       expect(seen.last.stage, equals(DownloadStage.completed));
     } finally {
       controller?.dispose();
+      await server?.close(force: true);
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('DesktopUpdateController.runPreflight reports disk space, permissions, and shortfall', () async {
+    // 1. Check-only controller preflight surfaces unsupportedInstall cleanly.
+    final checkClient = DistributorClient.open(
+      const DistributorClientOptions(
+        appId: 'com.example.flutterpf.ro',
+        currentVersion: '1.0.0',
+        platform: 'ios',
+      ),
+    );
+    final checkCtrl = DesktopUpdateController(checkClient);
+    var notified = 0;
+    checkCtrl.addListener(() => notified++);
+    try {
+      final ro = checkCtrl.runPreflight();
+      expect(ro.ok, isFalse);
+      expect(ro.issues, contains(PreflightIssue.unsupportedInstall));
+      expect(checkCtrl.lastPreflight, same(ro));
+      expect(notified, equals(1));
+    } finally {
+      checkCtrl.dispose();
+    }
+
+    // 2. Installed desktop controller preflight checks writable dir + disk shortfall.
+    final cli = _tryFindMonorepoCli();
+    if (cli == null) return;
+    final tmp = Directory.systemTemp.createTempSync('distributor-flutter-preflight-');
+    DesktopUpdateController? ctrl;
+    try {
+      final project = Directory(p.join(tmp.path, 'project'))..createSync();
+      final installRoot = Directory(p.join(tmp.path, 'installed'));
+      final v1Dir = Directory(p.join(tmp.path, 'v1'))..createSync();
+      final os = Platform.isWindows ? 'windows' : (Platform.isMacOS ? 'macos' : 'linux');
+      final entryName = Platform.isWindows ? 'demo.exe' : 'demo';
+      File(p.join(v1Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.0.0\n');
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', p.join(v1Dir.path, entryName)]);
+      }
+      File(p.join(project.path, 'distributor.yaml')).writeAsStringSync('''
+app:
+  id: com.example.flutterpf
+  name: Flutter PF
+  version: 1.0.0
+  entry: $entryName
+build:
+  provider: prebuilt
+targets:
+  $os:
+    formats: [distpkg]
+updates:
+  channel: stable
+  repository: http://127.0.0.1/
+signing:
+  release_key: keys/release.key
+  root_key: keys/root.key
+  root_metadata: keys/root.json
+output:
+  dir: dist
+  repository: dist/repository
+package:
+  zstd_level: 1
+''');
+      Future<void> runCli(List<String> args) async {
+        final r = await Process.run(cli, args, workingDirectory: project.path);
+        expect(r.exitCode, equals(0), reason: 'CLI failed: ${r.stdout}\n${r.stderr}');
+      }
+
+      await runCli(['keygen', '--quiet']);
+      await runCli(['package', '--input', v1Dir.path, '--version', '1.0.0', '--quiet']);
+      final pkg1 = Directory(p.join(project.path, 'dist', '1.0.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      await runCli([
+        'install',
+        pkg1,
+        '--install-root',
+        installRoot.path,
+        '--source',
+        'http://127.0.0.1/',
+        '--no-desktop',
+        '--quiet',
+      ]);
+
+      final client = DistributorClient.open(DistributorClientOptions(installRoot: installRoot.path));
+      ctrl = DesktopUpdateController(client);
+      ctrl.evaluateUpdate(
+        DistributorRemoteRelease(
+          version: '1.1.0',
+          downloadUrl: 'http://127.0.0.1/pkg-1.1.0.distpkg',
+          sha256: 'b' * 64,
+          downloadSize: 2 * 1024 * 1024,
+        ),
+      );
+
+      final pfOk = ctrl.runPreflight();
+      expect(pfOk.ok, isTrue);
+      expect(pfOk.diskSpaceOk, isTrue);
+      expect(pfOk.writable, isTrue);
+      expect(pfOk.availableBytes, greaterThan(0));
+      expect(pfOk.requiredBytes, greaterThan(0));
+      expect(ctrl.lastPreflight, same(pfOk));
+
+      final pfFail = ctrl.runPreflight(requiredBytes: 1 << 60);
+      expect(pfFail.ok, isFalse);
+      expect(pfFail.hasInsufficientDiskSpace, isTrue);
+      expect(pfFail.shortfallBytes, greaterThan(0));
+      expect(ctrl.lastPreflight, same(pfFail));
+    } finally {
+      ctrl?.dispose();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('DesktopUpdateController.events streams structured check and preflight events', () async {
+    final client = DistributorClient.open(
+      const DistributorClientOptions(
+        appId: 'com.example.flutterevents',
+        currentVersion: '1.0.0',
+        platform: 'ios',
+      ),
+    );
+    final ctrl = DesktopUpdateController(client);
+    final events = <DistributorEvent>[];
+    final sub = ctrl.events.listen(events.add);
+    try {
+      ctrl.evaluateUpdate(
+        const DistributorRemoteRelease(
+          version: '2.0.0',
+          downloadUrl: 'https://example.invalid/app-2.0.0',
+        ),
+      );
+      ctrl.runPreflight();
+      ctrl.drainEvents();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(events.any((e) => e.type == DistributorEventType.checkStarted), isTrue);
+      expect(
+        events.any((e) => e.type == DistributorEventType.checkCompleted && e.version == '2.0.0'),
+        isTrue,
+      );
+      final pfEv = events.firstWhere((e) => e.type == DistributorEventType.preflightFailed);
+      expect(pfEv.errorCode, equals(21));
+      expect(pfEv.toAnalyticsMap()['event'], equals('preflight_failed'));
+    } finally {
+      await sub.cancel();
+      ctrl.dispose();
+    }
+  });
+
+  test('DesktopUpdateController exposes registered urlSchemes from InstallInfo', () async {
+    final cli = _tryFindMonorepoCli();
+    if (cli == null || !isDesktopNativeSupported) return;
+    final tmp = Directory.systemTemp.createTempSync('distributor-flutter-urlschemes-');
+    DesktopUpdateController? ctrl;
+    try {
+      final project = Directory(p.join(tmp.path, 'project'))..createSync();
+      final installRoot = Directory(p.join(tmp.path, 'installed'));
+      final v1Dir = Directory(p.join(tmp.path, 'v1'))..createSync();
+      final os = Platform.isWindows ? 'windows' : (Platform.isMacOS ? 'macos' : 'linux');
+      final entryName = Platform.isWindows ? 'demo.exe' : 'demo';
+      File(p.join(v1Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.0.0\n');
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', p.join(v1Dir.path, entryName)]);
+      }
+
+      File(p.join(project.path, 'distributor.yaml')).writeAsStringSync('''
+app:
+  id: com.example.flutterurl
+  name: FlutterUrl
+  version: 1.0.0
+  entry: $entryName
+  url_schemes: [flutterurl, flutterurl-beta]
+build:
+  provider: prebuilt
+targets:
+  $os:
+    formats: [distpkg]
+updates:
+  channel: stable
+  repository: https://downloads.example.com/com.example.flutterurl/
+signing:
+  release_key: keys/release.key
+  root_key: keys/root.key
+  root_metadata: keys/root.json
+output:
+  dir: dist
+package:
+  zstd_level: 1
+''');
+
+      Future<void> runCli(List<String> args) async {
+        final r = await Process.run(cli, args, workingDirectory: project.path);
+        expect(r.exitCode, equals(0), reason: 'CLI failed: ${r.stdout}\n${r.stderr}');
+      }
+
+      await runCli(['keygen', '--quiet']);
+      await runCli(['package', '--input', v1Dir.path, '--quiet']);
+      final distV1 = Directory(p.join(project.path, 'dist', '1.0.0'));
+      final pkgV1 = distV1.listSync().whereType<File>().firstWhere((f) => f.path.endsWith('.distpkg'));
+      await runCli([
+        'install',
+        pkgV1.path,
+        '--install-root',
+        installRoot.path,
+        '--root-metadata',
+        p.join(project.path, 'keys', 'root.json'),
+        '--no-desktop',
+        '--quiet',
+      ]);
+
+      final client = DistributorClient.open(
+        DistributorClientOptions(installRoot: installRoot.path),
+      );
+      ctrl = DesktopUpdateController(client);
+      expect(ctrl.installInfo.urlSchemes, equals(['flutterurl', 'flutterurl-beta']));
+      expect(ctrl.urlSchemes, equals(['flutterurl', 'flutterurl-beta']));
+    } finally {
+      ctrl?.dispose();
+      if (tmp.existsSync()) tmp.deleteSync(recursive: true);
+    }
+  });
+
+  test('DesktopUpdateController pauseDownload, resumeDownload, and cancelDownload while paused', () async {
+    final cli = _tryFindMonorepoCli();
+    if (cli == null || !isDesktopNativeSupported) return;
+
+    final tmp = Directory.systemTemp.createTempSync('distributor-flutter-pause-');
+    HttpServer? server;
+    DesktopUpdateController? ctrl;
+    try {
+      final project = Directory(p.join(tmp.path, 'project'))..createSync();
+      final repoDir = Directory(p.join(tmp.path, 'repo'))..createSync();
+      final installRoot = Directory(p.join(tmp.path, 'installed'));
+      final v1Dir = Directory(p.join(tmp.path, 'v1'))..createSync();
+      final v2Dir = Directory(p.join(tmp.path, 'v2'))..createSync();
+      final os = Platform.isWindows ? 'windows' : (Platform.isMacOS ? 'macos' : 'linux');
+      final entryName = Platform.isWindows ? 'demo.exe' : 'demo';
+
+      var prng = 0x33445566;
+      final bigBytes = List<int>.generate(512 * 1024, (_) {
+        prng = (prng * 1664525 + 1013904223) & 0xffffffff;
+        return (prng >> 16) & 0xff;
+      });
+      File(p.join(v1Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.0.0\n');
+      File(p.join(v2Dir.path, entryName)).writeAsStringSync('#!/bin/sh\necho 1.1.0\n');
+      File(p.join(v2Dir.path, 'blob.bin')).writeAsBytesSync(bigBytes);
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['+x', p.join(v1Dir.path, entryName), p.join(v2Dir.path, entryName)]);
+      }
+
+      var rangeRequests = 0;
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      server.listen((req) async {
+        final rel = req.uri.path.replaceFirst(RegExp(r'^/+'), '');
+        final file = File(p.join(repoDir.path, rel));
+        if (!file.existsSync()) {
+          req.response.statusCode = HttpStatus.notFound;
+          await req.response.close();
+          return;
+        }
+        final all = file.readAsBytesSync();
+        var start = 0;
+        final range = req.headers.value(HttpHeaders.rangeHeader);
+        if (range != null && range.startsWith('bytes=')) {
+          rangeRequests++;
+          start = int.parse(range.substring(6).split('-').first);
+          req.response.statusCode = HttpStatus.partialContent;
+          req.response.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-${all.length - 1}/${all.length}');
+          req.response.headers.contentLength = all.length - start;
+        } else {
+          req.response.headers.contentLength = all.length;
+        }
+        try {
+          if (rel.endsWith('.distpkg')) {
+            const chunk = 8192;
+            for (var off = start; off < all.length; off += chunk) {
+              final end = (off + chunk < all.length) ? off + chunk : all.length;
+              req.response.add(all.sublist(off, end));
+              await req.response.flush();
+              await Future<void>.delayed(const Duration(milliseconds: 20));
+            }
+          } else {
+            req.response.add(all.sublist(start));
+          }
+          await req.response.close();
+        } catch (_) {
+          try {
+            await req.response.close();
+          } catch (_) {}
+        }
+      });
+      final repoUrl = 'http://127.0.0.1:${server.port}/';
+      final publishPathYaml = repoDir.path.replaceAll('\\', '/');
+
+      File(p.join(project.path, 'distributor.yaml')).writeAsStringSync('''
+app:
+  id: com.example.flutterpause
+  name: Flutter Pause
+  version: 1.0.0
+  entry: $entryName
+build:
+  provider: prebuilt
+targets:
+  $os:
+    formats: [distpkg]
+updates:
+  channel: stable
+  repository: $repoUrl
+signing:
+  release_key: keys/release.key
+  root_key: keys/root.key
+  root_metadata: keys/root.json
+output:
+  dir: dist
+  repository: dist/repository
+publish:
+  provider: local
+  path: "$publishPathYaml"
+package:
+  zstd_level: 1
+''');
+      Future<void> runCli(List<String> args) async {
+        final r = await Process.run(cli, args, workingDirectory: project.path);
+        expect(r.exitCode, equals(0), reason: 'CLI failed: ${r.stdout}\n${r.stderr}');
+      }
+
+      await runCli(['keygen', '--quiet']);
+      await runCli(['package', '--input', v1Dir.path, '--version', '1.0.0', '--quiet']);
+      await runCli(['package', '--input', v2Dir.path, '--version', '1.1.0', '--quiet']);
+      final pkg1 = Directory(p.join(project.path, 'dist', '1.0.0'))
+          .listSync()
+          .whereType<File>()
+          .firstWhere((f) => f.path.endsWith('.distpkg'))
+          .path;
+      await runCli(['release', '--version', '1.0.0', '--quiet']);
+      await runCli(['release', '--version', '1.1.0', '--quiet']);
+      await runCli(['publish', '--quiet']);
+      await runCli([
+        'install',
+        pkg1,
+        '--install-root',
+        installRoot.path,
+        '--source',
+        repoUrl,
+        '--no-desktop',
+        '--quiet',
+      ]);
+
+      final client = DistributorClient.open(DistributorClientOptions(installRoot: installRoot.path));
+      ctrl = DesktopUpdateController(client);
+      final evs = <DistributorEvent>[];
+      final sub = ctrl.events.listen(evs.add);
+      try {
+        final info = await ctrl.checkForUpdates();
+        expect(info?.hasUpdate, isTrue);
+
+        // 1. Pause mid-download -> wait for Core paused stage -> cancel while paused -> returns cleanly to available.
+        var pausedForCancel = false;
+        var cancelledWhilePaused = false;
+        void cancelListener() {
+          final c = ctrl!;
+          final pr = c.progress;
+          if (!pausedForCancel && c.canPause && pr != null && pr.receivedBytes >= 48 * 1024) {
+            pausedForCancel = true;
+            expect(c.pauseDownload(), isTrue);
+          }
+          if (pausedForCancel && !cancelledWhilePaused && c.downloadStage == DownloadStage.paused) {
+            cancelledWhilePaused = true;
+            expect(c.phase, equals(UpdatePhase.paused));
+            expect(c.isPaused, isTrue);
+            expect(c.canResume, isTrue);
+            expect(pr?.bytesPerSecond, equals(0.0));
+            c.cancelDownload();
+          }
+        }
+
+        ctrl.addListener(cancelListener);
+        final firstOk = await ctrl.downloadUpdate();
+        ctrl.removeListener(cancelListener);
+        expect(
+          firstOk,
+          isFalse,
+          reason:
+              'pausedForCancel=$pausedForCancel cancelledWhilePaused=$cancelledWhilePaused phase=${ctrl.phase} stage=${ctrl.downloadStage} progress=${ctrl.progress} events=${evs.map((e) => e.type.name).toList()}',
+        );
+        expect(pausedForCancel, isTrue);
+        expect(cancelledWhilePaused, isTrue);
+        expect(ctrl.phase, equals(UpdatePhase.available));
+        expect(ctrl.isPaused, isFalse);
+
+        // Allow cancelled worker thread to release update lock and flush download_cancelled event.
+        for (var i = 0; i < 40; i++) {
+          ctrl.drainEvents();
+          if (evs.any((e) => e.type == DistributorEventType.downloadCancelled)) break;
+          await Future<void>.delayed(const Duration(milliseconds: 25));
+        }
+        expect(evs.any((e) => e.type == DistributorEventType.downloadCancelled), isTrue);
+
+        // 2. Restart download (resumes from preserved .partial), pause again, resume to completion.
+        var didPause = false;
+        var didResume = false;
+        final phases = <UpdatePhase>[];
+        void resumeListener() {
+          final c = ctrl!;
+          phases.add(c.phase);
+          final pr = c.progress;
+          if (!didPause && c.canPause && pr != null && pr.receivedBytes >= 128 * 1024) {
+            didPause = true;
+            expect(c.pauseDownload(), isTrue);
+          }
+          if (didPause && !didResume && c.downloadStage == DownloadStage.paused) {
+            didResume = true;
+            expect(c.phase, equals(UpdatePhase.paused));
+            expect(c.isPaused, isTrue);
+            expect(c.canResume, isTrue);
+            expect(pr?.bytesPerSecond, equals(0.0));
+            expect(pr?.remainingSeconds, isNull);
+            Future<void>.delayed(const Duration(milliseconds: 120), () {
+              if (!c.isDisposed) expect(c.resumeDownload(), isTrue);
+            });
+          }
+        }
+
+        ctrl.addListener(resumeListener);
+        final ok = await ctrl.downloadUpdate();
+        ctrl.removeListener(resumeListener);
+        ctrl.drainEvents();
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(ok, isTrue);
+        expect(didPause, isTrue);
+        expect(didResume, isTrue);
+        expect(phases, contains(UpdatePhase.paused));
+        expect(ctrl.phase, equals(UpdatePhase.readyToApply));
+        expect(ctrl.isPaused, isFalse);
+        expect(rangeRequests, greaterThanOrEqualTo(2));
+        expect(evs.any((e) => e.type == DistributorEventType.downloadPaused), isTrue);
+        expect(evs.any((e) => e.type == DistributorEventType.downloadResumed), isTrue);
+      } finally {
+        await sub.cancel();
+      }
+    } finally {
+      ctrl?.dispose();
       await server?.close(force: true);
       if (tmp.existsSync()) tmp.deleteSync(recursive: true);
     }

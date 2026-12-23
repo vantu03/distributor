@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <limits>
 #if defined(__APPLE__) || defined(__linux__)
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -145,6 +146,25 @@ std::string repository_file(std::string_view base, std::string_view relative) {
 
 void UpdateClient::log(LogLevel level, std::string_view message) const {
     if (options_.logger) options_.logger->log(level, message);
+}
+
+void UpdateClient::set_event_sink(UpdateEventFn sink) {
+    const std::scoped_lock lk(event_mutex_);
+    options_.event_sink = std::move(sink);
+}
+
+void UpdateClient::emit_event(UpdateEvent ev) const {
+    UpdateEventFn sink;
+    {
+        const std::scoped_lock lk(event_mutex_);
+        sink = options_.event_sink;
+    }
+    if (!sink) return;
+    if (ev.timestamp_unix_ms == 0) ev.timestamp_unix_ms = current_unix_ms();
+    try {
+        sink(ev);
+    } catch (...) {
+    }
 }
 
 Result<InstallState> UpdateClient::current_state() const {
@@ -429,6 +449,7 @@ Result<InstallInfo> UpdateClient::info() const {
             i.cli_bin_dir = fs::to_utf8(layout_.bin_dir());
         }
     }
+    i.url_schemes = s.url_schemes;
     return i;
 }
 
@@ -494,6 +515,12 @@ Result<package::Root> UpdateClient::refresh_root(const CancelToken& cancel, cons
                 }
             }
             log(LogLevel::info, std::format("trusted root rotated to version {}", next.version));
+            UpdateEvent rot;
+            rot.type = UpdateEventType::root_rotated;
+            rot.version = std::to_string(next.version);
+            rot.from_version = std::to_string(root.version);
+            rot.message = std::format("trusted root rotated {} -> {}", root.version, next.version);
+            emit_event(std::move(rot));
             root = std::move(next);
         }
     }
@@ -597,6 +624,39 @@ Result<UpdateInfo> UpdateClient::check(const CancelToken& cancel) {
 }
 
 Result<UpdateInfo> UpdateClient::check(const CheckOptions& options, const CancelToken& cancel) {
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_started;
+        if (options.current_version) ev.from_version = *options.current_version;
+        emit_event(std::move(ev));
+    }
+    auto res = check_impl(options, cancel);
+    const auto elapsed_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (res) {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_completed;
+        ev.version = res->version;
+        ev.from_version = res->current_version;
+        ev.using_delta = res->using_delta;
+        ev.total_bytes = res->download_size;
+        ev.duration_ms = elapsed_ms;
+        ev.message = res->available ? "update_available" : "up_to_date";
+        emit_event(std::move(ev));
+    } else {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_failed;
+        ev.error_code = res.error().code;
+        ev.native_error = res.error().native;
+        ev.duration_ms = elapsed_ms;
+        ev.message = res.error().describe();
+        emit_event(std::move(ev));
+    }
+    return res;
+}
+
+Result<UpdateInfo> UpdateClient::check_impl(const CheckOptions& options, const CancelToken& cancel) {
     const std::scoped_lock guard(mutex_);
     DIST_ASSIGN(InstallState s, current_state());
     if (options.current_version && !options.current_version->empty()) {
@@ -743,6 +803,41 @@ Result<UpdateInfo> UpdateClient::check(const CheckOptions& options, const Cancel
 }
 
 Result<UpdateInfo> UpdateClient::evaluate_remote_release(const RemoteReleaseInput& input) {
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_started;
+        ev.version = input.version;
+        ev.from_version = input.current_version;
+        emit_event(std::move(ev));
+    }
+    auto res = evaluate_remote_release_impl(input);
+    const auto elapsed_ms = static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+    if (res) {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_completed;
+        ev.version = res->version;
+        ev.from_version = res->current_version;
+        ev.using_delta = res->using_delta;
+        ev.total_bytes = res->download_size;
+        ev.duration_ms = elapsed_ms;
+        ev.message = res->available ? "update_available" : "up_to_date";
+        emit_event(std::move(ev));
+    } else {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::check_failed;
+        ev.error_code = res.error().code;
+        ev.native_error = res.error().native;
+        ev.version = input.version;
+        ev.duration_ms = elapsed_ms;
+        ev.message = res.error().describe();
+        emit_event(std::move(ev));
+    }
+    return res;
+}
+
+Result<UpdateInfo> UpdateClient::evaluate_remote_release_impl(const RemoteReleaseInput& input) {
     const std::scoped_lock guard(mutex_);
     if (input.version.empty()) return fail(Errc::invalid_argument, "remote release version is required");
     DIST_ASSIGN(const Version remote_ver, Version::parse(input.version));
@@ -851,7 +946,339 @@ Result<UpdateInfo> UpdateClient::evaluate_remote_release(const RemoteReleaseInpu
     return info;
 }
 
+namespace {
+
+std::uint64_t sat_add(std::uint64_t a, std::uint64_t b) noexcept {
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+    return a > kMax - b ? kMax : a + b;
+}
+
+std::uint64_t sat_mul(std::uint64_t a, std::uint64_t b) noexcept {
+    constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+    if (a == 0 || b == 0) return 0;
+    return a > kMax / b ? kMax : a * b;
+}
+
+std::string format_bytes_human(std::uint64_t bytes) {
+    constexpr double kKiB = 1024.0;
+    constexpr double kMiB = 1024.0 * 1024.0;
+    constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+    if (bytes >= static_cast<std::uint64_t>(kGiB)) {
+        return std::format("{:.2f} GiB", static_cast<double>(bytes) / kGiB);
+    }
+    if (bytes >= static_cast<std::uint64_t>(kMiB)) {
+        return std::format("{:.1f} MiB", static_cast<double>(bytes) / kMiB);
+    }
+    if (bytes >= static_cast<std::uint64_t>(kKiB)) {
+        return std::format("{:.1f} KiB", static_cast<double>(bytes) / kKiB);
+    }
+    return std::format("{} B", bytes);
+}
+
+void append_message(std::string& dst, std::string_view part) {
+    if (part.empty()) return;
+    if (!dst.empty()) dst += "; ";
+    dst += part;
+}
+
+Errc preflight_primary_error(const PreflightResult& pf) noexcept {
+    if ((pf.issues & preflight_issue::unsupported_install) != 0) return Errc::unsupported;
+    if ((pf.issues & preflight_issue::incompatible_arch) != 0) return Errc::incompatible;
+    if ((pf.issues & preflight_issue::already_installed) != 0) return Errc::state;
+    if ((pf.issues & (preflight_issue::read_only_filesystem | preflight_issue::staging_not_writable |
+                      preflight_issue::install_not_writable)) != 0) {
+        return Errc::permission_denied;
+    }
+    if ((pf.issues & preflight_issue::insufficient_disk_space) != 0) return Errc::disk_full;
+    if ((pf.issues & preflight_issue::update_in_progress) != 0) return Errc::busy;
+    return Errc::state;
+}
+
+}  // namespace
+
+Result<PreflightResult> UpdateClient::preflight(const UpdateInfo* update, const PreflightOptions& options) const {
+    auto res = preflight_impl(update, options, /*check_lock=*/true);
+    if (res) {
+        UpdateEvent ev;
+        ev.type = res->ok ? UpdateEventType::preflight_completed : UpdateEventType::preflight_failed;
+        ev.error_code = res->ok ? Errc::ok : preflight_primary_error(*res);
+        ev.bytes = res->available_bytes;
+        ev.total_bytes = res->required_bytes;
+        if (update != nullptr) {
+            ev.version = update->version;
+            ev.from_version = update->current_version;
+            ev.using_delta = update->using_delta;
+        }
+        ev.message = res->ok ? (res->requires_elevation ? "elevation_required" : "ok") : res->message;
+        emit_event(std::move(ev));
+    }
+    return res;
+}
+
+Result<PreflightResult> UpdateClient::preflight_impl(const UpdateInfo* update, const PreflightOptions& options,
+                                                     bool check_lock) const {
+    DIST_ASSIGN(const InstallState s, current_state());
+    PreflightResult r;
+    const stdfs::path staging_root = layout_.root;
+    const stdfs::path install_root = s.target_path.empty() ? layout_.root : fs::from_utf8(s.target_path);
+    r.staging_path = staging_root.empty() ? std::string() : fs::to_utf8(staging_root);
+    r.install_path = install_root.empty() ? std::string() : fs::to_utf8(install_root);
+
+    const bool supported_install =
+        !check_only_ && s.install_kind == "distributor" && platform_supports_self_update() &&
+        (update == nullptr || !update->available || update->in_app_install_supported);
+    if (!supported_install) {
+        r.issues |= preflight_issue::unsupported_install;
+        if (check_only_) {
+            append_message(r.message, "in-app update installation is not supported in check-only mode");
+        } else if (s.install_kind != "distributor") {
+            append_message(r.message,
+                           "in-app update installation is not supported for installation kind '" + s.install_kind + "'");
+        } else if (!platform_supports_self_update()) {
+            append_message(r.message, "in-app self-update is not supported in this runtime environment");
+        } else {
+            append_message(r.message, "in-app installation is disabled for this update");
+        }
+        // Best-effort available disk space report when a path exists.
+        if (!staging_root.empty()) {
+            if (auto sp = fs::disk_space(staging_root)) {
+                r.staging_available_bytes = sp->available_bytes;
+                r.install_available_bytes = sp->available_bytes;
+                r.available_bytes = sp->available_bytes;
+            }
+        }
+        r.required_bytes = sat_add(options.required_bytes_override, options.extra_margin_bytes);
+        r.shortfall_bytes = r.required_bytes > r.available_bytes ? r.required_bytes - r.available_bytes : 0;
+        r.disk_space_ok = r.shortfall_bytes == 0;
+        r.ok = false;
+        return r;
+    }
+
+    // 1. Validate version & architecture compatibility when evaluating an update.
+    std::string target_version_str;
+    std::string target_arch = s.arch;
+    bool already_staged = false;
+    if (update != nullptr && update->available) {
+        if (auto parsed = Version::parse(update->version)) {
+            target_version_str = parsed->to_string();
+        } else {
+            target_version_str = update->version;
+        }
+        if (!update->artifact.arch.empty()) target_arch = update->artifact.arch;
+        if (!platform::is_arch_compatible(s.os, target_arch, platform::current_arch())) {
+            r.issues |= preflight_issue::incompatible_arch;
+            append_message(r.message, std::format("update artifact targets {}/{}, incompatible with host {}/{}", s.os,
+                                                  target_arch, platform::current_os(), platform::current_arch()));
+        }
+        if (target_version_str == s.current) {
+            r.issues |= preflight_issue::already_installed;
+            append_message(r.message, "version " + target_version_str + " is already installed");
+        }
+        std::error_code ec;
+        if (s.pending == target_version_str && stdfs::is_directory(layout_.version_dir(target_version_str), ec)) {
+            already_staged = true;
+        }
+    }
+
+    // 2. Probe write permissions on staging directories (root + existing cache/versions/state subdirs).
+    std::error_code ec;
+    const std::vector<stdfs::path> staging_probes = [&]() {
+        std::vector<stdfs::path> dirs;
+        if (!staging_root.empty()) dirs.push_back(staging_root);
+        for (const auto& sub : {layout_.cache_dir(), layout_.versions_dir(), layout_.state_dir()}) {
+            if (!sub.empty() && stdfs::is_directory(sub, ec)) dirs.push_back(sub);
+        }
+        return dirs;
+    }();
+    r.staging_writable = !staging_probes.empty();
+    for (const auto& d : staging_probes) {
+        const auto probe = fs::probe_directory_writable(d);
+        if (!probe.writable) {
+            r.staging_writable = false;
+            if (probe.read_only_filesystem) {
+                r.read_only_filesystem = true;
+                r.issues |= preflight_issue::read_only_filesystem;
+                append_message(r.message, "staging filesystem is read-only (" + fs::to_utf8(d) + ")");
+            } else {
+                r.issues |= preflight_issue::staging_not_writable;
+                append_message(r.message, "staging directory is not writable (" + fs::to_utf8(d) + "): " + probe.detail);
+            }
+            break;
+        }
+    }
+
+    // 3. Probe write permissions on the install target (may differ from staging for macOS .app / Linux /opt).
+    if (s.target_path.empty()) {
+        r.install_writable = r.staging_writable;
+    } else {
+        const stdfs::path tp = install_root;
+        const stdfs::path parent = tp.parent_path();
+        fs::WriteProbeResult tp_probe;
+#if defined(__APPLE__)
+        if (tp.extension() == ".app") {
+            tp_probe = fs::probe_directory_writable(parent.empty() ? tp : parent);
+        } else {
+            tp_probe = fs::probe_directory_writable(tp);
+            if (tp_probe.writable && !parent.empty()) tp_probe = fs::probe_directory_writable(parent);
+        }
+#else
+        tp_probe = fs::probe_directory_writable(tp);
+        if (tp_probe.writable && !parent.empty()) {
+            const auto parent_probe = fs::probe_directory_writable(parent);
+            if (!parent_probe.writable) tp_probe = parent_probe;
+        }
+#endif
+        if (tp_probe.writable) {
+            r.install_writable = true;
+        } else if (tp_probe.read_only_filesystem) {
+            r.install_writable = false;
+            r.read_only_filesystem = true;
+            r.issues |= preflight_issue::read_only_filesystem;
+            append_message(r.message, "installation filesystem is read-only (" + fs::to_utf8(tp) + ")");
+        } else {
+            r.install_writable = false;
+            bool can_elevate = false;
+#if defined(__APPLE__)
+            if (tp.extension() == ".app" && fs::to_utf8(parent) == "/Applications" &&
+                is_executable_file("/usr/bin/osascript")) {
+                can_elevate = true;
+            }
+#elif defined(__linux__)
+            const bool has_gui_session =
+                platform::env("DISPLAY").has_value() || platform::env("WAYLAND_DISPLAY").has_value();
+            if (has_gui_session && is_executable_file("/usr/bin/pkexec")) {
+                can_elevate = true;
+            }
+#endif
+            if (can_elevate) {
+                r.requires_elevation = true;
+            } else {
+                r.issues |= preflight_issue::install_not_writable;
+                append_message(r.message,
+                               "installation directory is not writable (" + fs::to_utf8(tp) + "): " + tp_probe.detail);
+            }
+        }
+    }
+    r.writable = r.staging_writable && (r.install_writable || r.requires_elevation) && !r.read_only_filesystem;
+
+    // 4. Non-blocking check for an already running update lock.
+    if (check_lock && r.staging_writable && stdfs::is_directory(layout_.state_dir(), ec)) {
+        auto lk = fs::FileLock::try_acquire(layout_.update_lock());
+        if (!lk && lk.error().code == Errc::busy) {
+            r.update_in_progress = true;
+            r.issues |= preflight_issue::update_in_progress;
+            append_message(r.message, "another update operation is already in progress");
+        }
+    }
+
+    // 5. Compute required bytes and verify free disk space on staging and target volumes.
+    const bool same_fs = s.target_path.empty() || fs::same_filesystem(staging_root, install_root);
+    std::uint64_t required_staging = 0;
+    std::uint64_t required_install = 0;
+    if (options.required_bytes_override > 0) {
+        required_staging = sat_add(options.required_bytes_override, options.extra_margin_bytes);
+        required_install = same_fs ? 0 : required_staging;
+    } else if (update != nullptr && update->available && !already_staged) {
+        const bool want_delta = update->delta_artifact.has_value();
+        const std::uint64_t active_size = want_delta ? update->delta_artifact->size : update->artifact.size;
+        std::uint64_t already_partial = 0;
+        if (active_size > 0 && !target_version_str.empty()) {
+            const std::string_view suffix = want_delta ? "delta.distdelta" : "full.distpkg";
+            const stdfs::path partial =
+                layout_.cache_dir() /
+                fs::from_utf8(std::format("{}-{}-{}-{}-{}.partial", s.app_id, target_version_str, s.os, target_arch,
+                                          suffix));
+            std::error_code pec;
+            if (stdfs::is_regular_file(partial, pec)) {
+                const auto fsz = stdfs::file_size(partial, pec);
+                if (!pec) already_partial = std::min<std::uint64_t>(fsz, active_size);
+            }
+        }
+        const std::uint64_t remaining_dl = active_size > already_partial ? active_size - already_partial : 0;
+        const std::uint64_t full_size = update->artifact.size > 0 ? update->artifact.size : active_size;
+        if (full_size > 0) {
+            // Unpacked Zstd archive estimate (~2x compressed size) + bounded safety margin (1..16 MiB).
+            const std::uint64_t unpacked = sat_mul(full_size, 2);
+            const std::uint64_t margin =
+                std::clamp<std::uint64_t>(full_size / 4, std::uint64_t{1} << 20, std::uint64_t{16} << 20);
+            required_staging = sat_add(sat_add(remaining_dl, unpacked), sat_add(margin, options.extra_margin_bytes));
+            required_install = same_fs ? 0 : sat_add(unpacked, sat_add(margin, options.extra_margin_bytes));
+        } else {
+            // Unknown Content-Length / size: require a sensible minimum floor (32 MiB + caller margin).
+            required_staging = sat_add(std::uint64_t{32} << 20, options.extra_margin_bytes);
+            required_install = same_fs ? 0 : required_staging;
+        }
+    } else {
+        required_staging = options.extra_margin_bytes;
+        required_install = same_fs ? 0 : options.extra_margin_bytes;
+    }
+
+    auto staging_space = fs::disk_space(staging_root);
+    if (staging_space) {
+        r.staging_available_bytes = staging_space->available_bytes;
+    }
+    if (same_fs) {
+        r.install_available_bytes = r.staging_available_bytes;
+    } else if (auto install_space = fs::disk_space(install_root)) {
+        r.install_available_bytes = install_space->available_bytes;
+    }
+
+    const std::uint64_t staging_shortfall =
+        (staging_space && required_staging > r.staging_available_bytes) ? (required_staging - r.staging_available_bytes)
+                                                                        : 0;
+    const std::uint64_t install_shortfall =
+        (!same_fs && required_install > r.install_available_bytes) ? (required_install - r.install_available_bytes) : 0;
+
+    if (install_shortfall > staging_shortfall) {
+        r.required_bytes = required_install;
+        r.available_bytes = r.install_available_bytes;
+        r.shortfall_bytes = install_shortfall;
+    } else {
+        r.required_bytes = required_staging;
+        r.available_bytes = r.staging_available_bytes;
+        r.shortfall_bytes = staging_shortfall;
+    }
+    r.disk_space_ok = (r.shortfall_bytes == 0);
+    if (!r.disk_space_ok) {
+        r.issues |= preflight_issue::insufficient_disk_space;
+        const std::string& limiting_path =
+            (install_shortfall > staging_shortfall) ? r.install_path : r.staging_path;
+        append_message(r.message,
+                       std::format("insufficient disk space on {}: need {}, available {} (short by {})", limiting_path,
+                                   format_bytes_human(r.required_bytes), format_bytes_human(r.available_bytes),
+                                   format_bytes_human(r.shortfall_bytes)));
+    }
+
+    r.ok = (r.issues == preflight_issue::none);
+    if (r.ok && r.requires_elevation && r.message.empty()) {
+        r.message = "administrator privileges will be requested when applying the update";
+    }
+    return r;
+}
+
 Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn& progress, const CancelToken& cancel) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = download_impl(update, progress, cancel, t0);
+    if (!res) {
+        const auto elapsed_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+        UpdateEvent ev;
+        ev.type = res.error().code == Errc::cancelled ? UpdateEventType::download_cancelled
+                                                      : UpdateEventType::download_failed;
+        ev.error_code = res.error().code;
+        ev.native_error = res.error().native;
+        ev.version = update.version;
+        ev.from_version = update.current_version;
+        ev.using_delta = update.using_delta;
+        ev.duration_ms = elapsed_ms;
+        ev.message = res.error().describe();
+        emit_event(std::move(ev));
+    }
+    return res;
+}
+
+Result<> UpdateClient::download_impl(const UpdateInfo& update, const UpdateProgressFn& progress,
+                                     const CancelToken& cancel, std::chrono::steady_clock::time_point started_at) {
     if (!update.available) return fail(Errc::invalid_argument, "no update to download");
     if (check_only_) {
         return fail(Errc::unsupported, "in-app update download is not supported in check-only mode");
@@ -873,9 +1300,35 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
     std::error_code ec;
     if (s.pending == v && stdfs::is_directory(layout_.version_dir(v), ec)) {
         tracker.complete(update.using_delta, update.download_size);
+        UpdateEvent ev;
+        ev.type = UpdateEventType::stage_completed;
+        ev.version = v;
+        ev.from_version = s.current;
+        ev.using_delta = update.using_delta;
+        ev.bytes = update.download_size;
+        ev.total_bytes = update.download_size;
+        ev.message = "already_staged";
+        emit_event(std::move(ev));
         return {};  // already staged
     }
     if (v == s.current) return fail(Errc::state, "version " + v + " is already installed");
+
+    // Run Core preflight (disk space + write permissions + arch) before opening any HTTP connection.
+    DIST_ASSIGN(const PreflightResult pf, preflight_impl(&update, PreflightOptions{}, /*check_lock=*/false));
+    if (!pf.ok) {
+        const Errc err_code = preflight_primary_error(pf);
+        UpdateEvent ev;
+        ev.type = UpdateEventType::preflight_failed;
+        ev.error_code = err_code;
+        ev.version = v;
+        ev.from_version = s.current;
+        ev.using_delta = update.using_delta;
+        ev.bytes = pf.available_bytes;
+        ev.total_bytes = pf.required_bytes;
+        ev.message = pf.message;
+        emit_event(std::move(ev));
+        return fail(err_code, pf.message);
+    }
 
     DIST_TRY(fs::create_directories(layout_.cache_dir()));
     DIST_TRY(fs::create_directories(layout_.versions_dir()));
@@ -897,17 +1350,127 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
         req.url = art.url;
         req.allow_insecure_http = options_.allow_insecure_http;
         req.headers = !update.request_headers.empty() ? update.request_headers : merge_headers(std::nullopt, {});
+        req.on_retry = [this, &v, &s, is_delta, &art](int attempt, const Error& err) {
+            UpdateEvent ev;
+            ev.type = UpdateEventType::download_retry;
+            ev.error_code = err.code;
+            ev.native_error = err.native;
+            ev.using_delta = is_delta;
+            ev.attempt = attempt;
+            ev.total_bytes = art.size;
+            ev.version = v;
+            ev.from_version = s.current;
+            ev.message = err.describe();
+            emit_event(std::move(ev));
+        };
         log(LogLevel::info, "downloading " + req.url);
+        {
+            UpdateEvent ev;
+            ev.type = UpdateEventType::download_started;
+            ev.using_delta = is_delta;
+            ev.total_bytes = art.size;
+            ev.version = v;
+            ev.from_version = s.current;
+            emit_event(std::move(ev));
+        }
+        const auto dl_t0 = std::chrono::steady_clock::now();
         tracker.set_using_delta(is_delta);
-        DIST_TRY(net::download(
-            req, partial, art.size,
-            [&tracker](const net::TransferEvent& ev) { tracker.on_transfer(ev); }, cancel));
+        auto partial_bytes_on_disk = [&]() -> std::uint64_t {
+            std::error_code pec;
+            if (stdfs::is_regular_file(partial, pec)) {
+                const auto fsz = stdfs::file_size(partial, pec);
+                if (!pec) return fsz;
+            }
+            return 0;
+        };
+        auto handle_pause = [&]() -> Result<> {
+            const std::uint64_t on_disk = partial_bytes_on_disk();
+            const std::uint64_t known_total = art.size > 0 ? art.size : tracker.last_emitted().total_bytes;
+            tracker.pause(on_disk, known_total);
+            {
+                UpdateEvent ev;
+                ev.type = UpdateEventType::download_paused;
+                ev.using_delta = is_delta;
+                ev.bytes = on_disk;
+                ev.total_bytes = known_total;
+                ev.version = v;
+                ev.from_version = s.current;
+                ev.message = "download paused";
+                emit_event(std::move(ev));
+            }
+            log(LogLevel::info, std::format("paused download at {} bytes", on_disk));
+            if (!cancel.wait_while_paused()) {
+                return fail(Errc::cancelled, "operation cancelled");
+            }
+            const std::uint64_t resume_off = partial_bytes_on_disk();
+            tracker.resume();
+            {
+                UpdateEvent ev;
+                ev.type = UpdateEventType::download_resumed;
+                ev.using_delta = is_delta;
+                ev.bytes = resume_off;
+                ev.total_bytes = known_total;
+                ev.version = v;
+                ev.from_version = s.current;
+                ev.message = "download resumed";
+                emit_event(std::move(ev));
+            }
+            log(LogLevel::info, std::format("resumed download from {} bytes", resume_off));
+            return {};
+        };
+        for (;;) {
+            if (cancel.paused()) {
+                DIST_TRY(handle_pause());
+            }
+            auto dl = net::download(
+                req, partial, art.size,
+                [&tracker](const net::TransferEvent& ev) { tracker.on_transfer(ev); }, cancel);
+            if (dl) break;
+            if (dl.error().code == Errc::cancelled && !cancel.cancelled()) {
+                DIST_TRY(handle_pause());
+                continue;
+            }
+            return std::unexpected(dl.error());
+        }
         DIST_ASSIGN(fs::File f, fs::File::open(partial, fs::File::Mode::read));
         DIST_ASSIGN(const std::uint64_t size, f.size());
         (void)f.close();
         out_size = size;
+        {
+            UpdateEvent ev;
+            ev.type = UpdateEventType::download_completed;
+            ev.using_delta = is_delta;
+            ev.bytes = size;
+            ev.total_bytes = art.size > 0 ? art.size : size;
+            ev.duration_ms = static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - dl_t0)
+                    .count());
+            ev.version = v;
+            ev.from_version = s.current;
+            emit_event(std::move(ev));
+        }
         if (art.size != 0 && size != art.size) {
-            return fail(Errc::corrupt, std::format("downloaded {} bytes, release metadata declares {}", size, art.size));
+            const std::string msg = std::format("downloaded {} bytes, release metadata declares {}", size, art.size);
+            UpdateEvent ev;
+            ev.type = UpdateEventType::verify_failed;
+            ev.error_code = Errc::corrupt;
+            ev.using_delta = is_delta;
+            ev.bytes = size;
+            ev.total_bytes = art.size;
+            ev.version = v;
+            ev.from_version = s.current;
+            ev.message = msg;
+            emit_event(std::move(ev));
+            return fail(Errc::corrupt, msg);
+        }
+        {
+            UpdateEvent ev;
+            ev.type = UpdateEventType::verify_started;
+            ev.using_delta = is_delta;
+            ev.total_bytes = size;
+            ev.version = v;
+            ev.from_version = s.current;
+            emit_event(std::move(ev));
         }
         tracker.begin_stage(ProgressStage::verifying, is_delta, size);
         DIST_ASSIGN(const auto digest,
@@ -916,7 +1479,18 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
                         cancel));
         if (crypto::hex(digest) != art.sha256) {
             (void)fs::remove_all(partial);
-            return fail(Errc::hash_mismatch, "downloaded package does not match the signed release metadata");
+            const std::string msg = "downloaded package does not match the signed release metadata";
+            UpdateEvent ev;
+            ev.type = UpdateEventType::verify_failed;
+            ev.error_code = Errc::hash_mismatch;
+            ev.using_delta = is_delta;
+            ev.bytes = size;
+            ev.total_bytes = size;
+            ev.version = v;
+            ev.from_version = s.current;
+            ev.message = msg;
+            emit_event(std::move(ev));
+            return fail(Errc::hash_mismatch, msg);
         }
         return fs::rename_replace(partial, out_verified);
     };
@@ -940,6 +1514,15 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
                 }
                 return layout_.version_dir(s.current);
             }();
+            {
+                UpdateEvent ev;
+                ev.type = UpdateEventType::stage_started;
+                ev.using_delta = true;
+                ev.total_bytes = delta_file_bytes;
+                ev.version = v;
+                ev.from_version = s.current;
+                emit_event(std::move(ev));
+            }
             tracker.begin_stage(ProgressStage::applying_delta, true, 0);
             auto applied = package::apply_delta(
                 verified_delta, delta_source, staging, root, expect, s.current,
@@ -954,12 +1537,32 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
             } else {
                 log(LogLevel::warning, "delta apply failed (" + applied.error().describe() + "); falling back to full package");
                 (void)fs::remove_all(staging);
+                UpdateEvent ev;
+                ev.type = UpdateEventType::delta_fallback;
+                ev.error_code = applied.error().code;
+                ev.native_error = applied.error().native;
+                ev.using_delta = true;
+                ev.total_bytes = update.artifact.size;
+                ev.version = v;
+                ev.from_version = s.current;
+                ev.message = applied.error().describe();
+                emit_event(std::move(ev));
                 tracker.begin_stage(ProgressStage::falling_back_to_full, false, update.artifact.size);
             }
         } else if (dr.error().code == Errc::cancelled) {
             return std::unexpected(dr.error());
         } else {
             log(LogLevel::warning, "delta download failed (" + dr.error().describe() + "); falling back to full package");
+            UpdateEvent ev;
+            ev.type = UpdateEventType::delta_fallback;
+            ev.error_code = dr.error().code;
+            ev.native_error = dr.error().native;
+            ev.using_delta = true;
+            ev.total_bytes = update.artifact.size;
+            ev.version = v;
+            ev.from_version = s.current;
+            ev.message = dr.error().describe();
+            emit_event(std::move(ev));
             tracker.begin_stage(ProgressStage::falling_back_to_full, false, update.artifact.size);
         }
     }
@@ -969,13 +1572,36 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
         std::uint64_t full_file_bytes = 0;
         DIST_TRY(download_and_verify(update.artifact, "full.distpkg", false, verified, full_file_bytes));
         log(LogLevel::info, "verifying and staging " + v);
+        {
+            UpdateEvent ev;
+            ev.type = UpdateEventType::stage_started;
+            ev.using_delta = false;
+            ev.total_bytes = full_file_bytes;
+            ev.version = v;
+            ev.from_version = s.current;
+            emit_event(std::move(ev));
+        }
         tracker.begin_stage(ProgressStage::extracting, false, 0);
-        DIST_ASSIGN(package::Manifest m,
-                    package::extract_package(
-                        verified, staging, root, expect,
-                        [&tracker](std::uint64_t d, std::uint64_t t) { tracker.update_stage(d, t); }, cancel));
+        auto extracted = package::extract_package(
+            verified, staging, root, expect,
+            [&tracker](std::uint64_t d, std::uint64_t t) { tracker.update_stage(d, t); }, cancel);
         (void)fs::remove_all(verified);
-        staged_manifest = std::move(m);
+        if (!extracted) {
+            if (extracted.error().code == Errc::signature_invalid || extracted.error().code == Errc::hash_mismatch ||
+                extracted.error().code == Errc::untrusted) {
+                UpdateEvent ev;
+                ev.type = UpdateEventType::verify_failed;
+                ev.error_code = extracted.error().code;
+                ev.native_error = extracted.error().native;
+                ev.using_delta = false;
+                ev.version = v;
+                ev.from_version = s.current;
+                ev.message = extracted.error().describe();
+                emit_event(std::move(ev));
+            }
+            return std::unexpected(extracted.error());
+        }
+        staged_manifest = std::move(*extracted);
         used_delta = false;
         final_package_bytes = full_file_bytes;
     }
@@ -984,6 +1610,15 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
         const stdfs::path staged_entry = staging / fs::from_utf8(staged_manifest->entry);
         if (auto sig = package::verify_os_signature(staged_entry); !sig) {
             (void)fs::remove_all(staging);
+            UpdateEvent ev;
+            ev.type = UpdateEventType::verify_failed;
+            ev.error_code = sig.error().code;
+            ev.native_error = sig.error().native;
+            ev.using_delta = used_delta;
+            ev.version = v;
+            ev.from_version = s.current;
+            ev.message = sig.error().describe();
+            emit_event(std::move(ev));
             return std::unexpected(sig.error());
         }
     }
@@ -1005,19 +1640,58 @@ Result<> UpdateClient::download(const UpdateInfo& update, const UpdateProgressFn
     DIST_TRY(save_state(layout_, fresh));
     log(LogLevel::info, "update " + v + " is staged and ready to apply");
     tracker.complete(used_delta, final_package_bytes);
+    {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::stage_completed;
+        ev.using_delta = used_delta;
+        ev.bytes = final_package_bytes;
+        ev.total_bytes = final_package_bytes;
+        ev.duration_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started_at)
+                .count());
+        ev.version = v;
+        ev.from_version = s.current;
+        emit_event(std::move(ev));
+    }
     return {};
 }
 
 Result<> UpdateClient::apply(const ApplyOptions& options) {
+    std::string target_ver;
+    std::string from_ver;
+    auto res = apply_impl(options, target_ver, from_ver);
+    if (res) {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::apply_started;
+        ev.version = target_ver;
+        ev.from_version = from_ver;
+        emit_event(std::move(ev));
+    } else {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::apply_failed;
+        ev.error_code = res.error().code;
+        ev.native_error = res.error().native;
+        ev.version = target_ver;
+        ev.from_version = from_ver;
+        ev.message = res.error().describe();
+        emit_event(std::move(ev));
+    }
+    return res;
+}
+
+Result<> UpdateClient::apply_impl(const ApplyOptions& options, std::string& out_target_version,
+                                  std::string& out_from_version) {
     if (check_only_) {
         return fail(Errc::unsupported, "in-app update apply is not supported in check-only mode");
     }
     DIST_ASSIGN(const InstallState s, load_state(layout_));
+    out_from_version = s.current;
     if (s.install_kind != "distributor" || !platform_supports_self_update()) {
         return fail(Errc::unsupported,
                     "in-app update apply is not supported for this installation (" + s.install_kind + ")");
     }
     if (!s.pending) return fail(Errc::state, "no staged update; call download first");
+    out_target_version = *s.pending;
     std::error_code ec;
     stdfs::path updater_exe = layout_.updater();
     if (!s.target_path.empty()) {
@@ -1116,6 +1790,12 @@ Result<bool> UpdateClient::mark_healthy() {
     if (!core::mark_healthy(s, running)) return false;
     DIST_TRY(save_state(layout_, s));
     log(LogLevel::info, "version " + running + " marked healthy");
+    {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::healthy_marked;
+        ev.version = running;
+        emit_event(std::move(ev));
+    }
     if (auto ul = fs::FileLock::try_acquire(layout_.update_lock()); ul) collect_garbage(s, layout_);
     return true;
 }
@@ -1129,6 +1809,14 @@ Result<std::string> UpdateClient::rollback() {
     DIST_ASSIGN(const std::string from, rollback_to_last_known_good(s, layout_));
     DIST_TRY(save_state(layout_, s));
     log(LogLevel::warning, std::format("rolled back from {} to {}", from, s.current));
+    {
+        UpdateEvent ev;
+        ev.type = UpdateEventType::rollback_triggered;
+        ev.version = s.current;
+        ev.from_version = from;
+        ev.message = std::format("rolled back from {} to {}", from, s.current);
+        emit_event(std::move(ev));
+    }
     return s.current;
 }
 

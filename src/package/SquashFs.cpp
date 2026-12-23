@@ -400,6 +400,7 @@ Result<LinuxPackageResult> create_squashfs(const SquashFsOptions& o, const Cance
 
 Result<LinuxPackageResult> create_appimage(const AppImageOptions& o, const CancelToken& cancel) {
     if (!is_valid_app_id(o.pkg.app_id)) return fail(Errc::invalid_argument, "invalid app_id");
+    DIST_ASSIGN(const auto schemes, normalize_url_schemes(o.pkg.url_schemes));
     std::error_code ec;
     if (!stdfs::is_regular_file(o.runtime_binary, ec)) {
         return fail(Errc::not_found,
@@ -455,8 +456,13 @@ Result<LinuxPackageResult> create_appimage(const AppImageOptions& o, const Cance
                                            o.pkg.entry);
     DIST_TRY(fs::write_file_atomic(appdir / "AppRun", apprun, true));
     DIST_TRY(fs::set_permissions(appdir / "AppRun", 0755));
-    const std::string desktop = std::format("[Desktop Entry]\nType=Application\nName={}\nExec={}\nIcon={}\nCategories=Utility;\n",
-                                            o.pkg.app_name.empty() ? o.pkg.app_id : o.pkg.app_name, o.pkg.entry, o.pkg.app_id);
+    std::string desktop = std::format("[Desktop Entry]\nType=Application\nName={}\nExec={} %U\nIcon={}\nCategories=Utility;\n",
+                                      o.pkg.app_name.empty() ? o.pkg.app_id : o.pkg.app_name, o.pkg.entry, o.pkg.app_id);
+    if (!schemes.empty()) {
+        desktop += "MimeType=";
+        for (const auto& sc : schemes) desktop += "x-scheme-handler/" + sc + ";";
+        desktop += "\n";
+    }
     DIST_TRY(fs::write_file_atomic(appdir / fs::from_utf8(o.pkg.app_id + ".desktop"), desktop));
     if (!o.pkg.icon.empty()) {
         const stdfs::path icon_src = o.pkg.input_dir / fs::from_utf8(o.pkg.icon);

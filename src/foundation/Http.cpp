@@ -103,16 +103,20 @@ bool retryable(const Error& e) {
 }
 
 template <typename F>
-auto with_retry(const RetryPolicy& policy, const CancelToken& cancel, F&& attempt) -> decltype(attempt()) {
+auto with_retry(const RetryPolicy& policy, const CancelToken& cancel,
+                const std::function<void(int attempt, const Error& err)>& on_retry, F&& attempt)
+    -> decltype(attempt()) {
     auto backoff = policy.initial_backoff;
     for (int i = 1;; ++i) {
         auto result = attempt();
-        if (result || i >= policy.attempts || !retryable(result.error()) || cancel.cancelled()) {
+        if (result || i >= policy.attempts || !retryable(result.error()) || cancel.cancelled() || cancel.paused()) {
             return result;
         }
+        if (on_retry) on_retry(i, result.error());
         const auto until = std::chrono::steady_clock::now() + backoff;
         while (std::chrono::steady_clock::now() < until) {
             if (cancel.cancelled()) return fail(Errc::cancelled, "operation cancelled");
+            if (cancel.paused()) return fail(Errc::cancelled, "download paused");
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         backoff = std::min(backoff * 2, policy.max_backoff);
@@ -152,6 +156,10 @@ Result<> download_file(const Request& r, const std::filesystem::path& dest, std:
     std::uint64_t done = offset;
     for (;;) {
         DIST_TRY(cancel.check());
+        if (cancel.paused()) {
+            DIST_TRY(out.sync());
+            return fail(Errc::cancelled, "download paused");
+        }
         DIST_ASSIGN(const std::size_t n, in.read(buffer));
         if (n == 0) break;
         DIST_TRY(out.write_all(std::span(buffer).first(n)));
@@ -212,6 +220,7 @@ struct Transfer {
     bool status_checked = false;
     bool discard = false;
     bool wrote_any = false;
+    bool aborted_by_token = false;
     std::chrono::steady_clock::time_point last_write_time{std::chrono::steady_clock::now()};
 };
 
@@ -313,12 +322,16 @@ std::size_t on_write(char* data, std::size_t size, std::size_t nmemb, void* user
         const std::uint64_t resumed_val = t->resumed ? *t->resumed : 0;
         (*t->progress)(TransferEvent{t->base + t->received, t->total, resumed_val, n, false, false});
     }
+    if (t->cancel && (t->cancel->cancelled() || t->cancel->paused())) {
+        t->aborted_by_token = true;
+        return 0;  // abort immediately after flushing this chunk cleanly to disk
+    }
     return n;
 }
 
 int on_progress(void* user, curl_off_t dltotal, curl_off_t, curl_off_t, curl_off_t) {
     auto* t = static_cast<Transfer*>(user);
-    if (t->cancel->cancelled()) return 1;
+    if (t->cancel->cancelled() || t->cancel->paused()) return 1;
     if (t->status_checked && !t->discard) {
         if (dltotal > 0 && t->total == 0) {
             t->total = t->base + static_cast<std::uint64_t>(dltotal);
@@ -389,7 +402,9 @@ Result<long> perform(const Request& r, Transfer& t, std::uint64_t resume_from) {
     curl_easy_getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     if (t.over_limit) return fail(Errc::limit_exceeded, "server sent more data than declared: " + r.url);
     if (t.write_failed) return std::unexpected(t.write_error);
-    if (rc == CURLE_ABORTED_BY_CALLBACK) return fail(Errc::cancelled, "download cancelled");
+    if (t.aborted_by_token || rc == CURLE_ABORTED_BY_CALLBACK) {
+        return fail(Errc::cancelled, (t.cancel && t.cancel->paused()) ? "download paused" : "download cancelled");
+    }
     if (rc == CURLE_OPERATION_TIMEDOUT) return fail(Errc::timeout, std::string("timed out: ") + errbuf);
     if (rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_SSL_CACERT_BADFILE || rc == CURLE_SSL_CONNECT_ERROR) {
         return fail(Errc::untrusted, std::string("TLS verification failed: ") + (errbuf[0] ? errbuf : curl_easy_strerror(rc)), rc);
@@ -537,9 +552,9 @@ Result<std::string> fetch(const Request& request, std::size_t max_bytes, const C
     DIST_TRY(check_scheme(request));
     if (starts_with_ci(request.url, "file://")) return fetch_file(request, max_bytes);
 #if defined(DISTRIBUTOR_HAS_CURL)
-    return with_retry(retry, cancel, [&] { return fetch_http(request, max_bytes, cancel); });
+    return with_retry(retry, cancel, request.on_retry, [&] { return fetch_http(request, max_bytes, cancel); });
 #elif defined(_WIN32)
-    return with_retry(retry, cancel, [&]() -> Result<std::string> {
+    return with_retry(retry, cancel, request.on_retry, [&]() -> Result<std::string> {
         std::string body;
         DIST_ASSIGN(const long status, detail::winhttp_stream(
                                            request, 0, max_bytes,
@@ -573,11 +588,11 @@ Result<> download(const Request& request, const std::filesystem::path& destinati
         effective_resumed = 0;
     }
 #if defined(DISTRIBUTOR_HAS_CURL)
-    return with_retry(retry, cancel, [&] {
+    return with_retry(retry, cancel, request.on_retry, [&] {
         return download_http(request, destination, expected_size, effective_resumed, progress, cancel);
     });
 #elif defined(_WIN32)
-    return with_retry(retry, cancel, [&]() -> Result<> {
+    return with_retry(retry, cancel, request.on_retry, [&]() -> Result<> {
         DIST_ASSIGN(fs::File out, fs::File::open(destination, fs::File::Mode::read_write));
         DIST_ASSIGN(std::uint64_t offset, out.size());
         if (expected_size != 0 && offset > expected_size) {

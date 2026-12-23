@@ -7,7 +7,7 @@ import 'dart:async';
 import 'native_client.dart';
 import 'package:flutter/foundation.dart';
 
-enum UpdatePhase { idle, checking, available, downloading, readyToApply, applying, error }
+enum UpdatePhase { idle, checking, available, downloading, paused, readyToApply, applying, error }
 
 final class DesktopUpdateController extends ChangeNotifier {
   DesktopUpdateController(this._client);
@@ -17,10 +17,13 @@ final class DesktopUpdateController extends ChangeNotifier {
   UpdatePhase _phase = UpdatePhase.idle;
   DistributorUpdateInfo? _update;
   DownloadProgress? _progress;
+  PreflightResult? _lastPreflight;
   DistributorException? _error;
   StreamSubscription<DownloadProgress>? _subscription;
   Completer<bool>? _downloadCompleter;
+  bool _disposed = false;
 
+  bool get isDisposed => _disposed;
   UpdatePhase get phase => _phase;
   DistributorUpdateInfo? get availableUpdate => _update;
   bool get hasUpdate => _update?.hasUpdate ?? false;
@@ -28,10 +31,19 @@ final class DesktopUpdateController extends ChangeNotifier {
   bool get usingDelta => _progress?.usingDelta ?? _update?.usingDelta ?? false;
   DownloadProgress? get progress => _progress;
   DownloadStage? get downloadStage => _progress?.stage;
+  bool get isPaused => _phase == UpdatePhase.paused;
+  bool get canPause => _phase == UpdatePhase.downloading;
+  bool get canResume => _phase == UpdatePhase.paused;
+  PreflightResult? get lastPreflight => _lastPreflight;
   DistributorException? get lastError => _error;
+  /// Broadcast stream of structured lifecycle events from Distributor Core
+  /// (ideal for Firebase Analytics, Sentry breadcrumbs, and audit logging).
+  Stream<DistributorEvent> get events => _client.events;
+  List<DistributorEvent> drainEvents() => _client.drainEvents();
   DistributorInstallInfo get installInfo => _client.getInstallInfo();
   String get cliName => installInfo.cliName;
   String get cliBinDir => installInfo.cliBinDir;
+  List<String> get urlSchemes => installInfo.urlSchemes;
   DistributorUserPaths get userPaths => _client.getUserPaths();
   bool get autoUpdate => _client.getAutoUpdate();
 
@@ -49,6 +61,7 @@ final class DesktopUpdateController extends ChangeNotifier {
     try {
       final info = await _client.checkForUpdates(options);
       _update = info;
+      _lastPreflight = null;
       _setState(info.available ? UpdatePhase.available : UpdatePhase.idle);
       return info;
     } on DistributorException catch (e) {
@@ -63,12 +76,29 @@ final class DesktopUpdateController extends ChangeNotifier {
     try {
       final info = _client.evaluateUpdate(release);
       _update = info;
+      _lastPreflight = null;
       _setState(info.available ? UpdatePhase.available : UpdatePhase.idle, error: null);
       return info;
     } on DistributorException catch (e) {
       _setState(UpdatePhase.error, error: e);
       return null;
     }
+  }
+
+  /// Runs Distributor Core's preflight check (disk space, write permissions,
+  /// read-only filesystem, elevation requirement, and update lock state) so the
+  /// application UI can warn the user before starting a download.
+  PreflightResult runPreflight({
+    int requiredBytes = 0,
+    int extraMarginBytes = 0,
+  }) {
+    final result = _client.preflight(
+      requiredBytes: requiredBytes,
+      extraMarginBytes: extraMarginBytes,
+    );
+    _lastPreflight = result;
+    notifyListeners();
+    return result;
   }
 
   /// Downloads and cryptographically verifies the update in the native C++
@@ -102,6 +132,11 @@ final class DesktopUpdateController extends ChangeNotifier {
     _subscription = _client.downloadUpdatesStream().listen(
       (p) {
         _progress = p;
+        if (p.stage == DownloadStage.paused) {
+          _phase = UpdatePhase.paused;
+        } else if (_phase == UpdatePhase.paused && !_client.isDownloadPaused) {
+          _phase = UpdatePhase.downloading;
+        }
         notifyListeners();
       },
       onError: (Object err) {
@@ -128,6 +163,25 @@ final class DesktopUpdateController extends ChangeNotifier {
     return completer.future;
   }
 
+  /// Cooperatively pauses the active download in Distributor Core (flushes
+  /// `.partial` to disk and releases the HTTP socket cleanly).
+  /// Returns `true` if the download entered the paused state.
+  bool pauseDownload() {
+    if (_phase != UpdatePhase.downloading) return false;
+    if (!_client.pauseActiveDownload()) return false;
+    _setState(UpdatePhase.paused);
+    return true;
+  }
+
+  /// Resumes a paused download via HTTP Range from the exact flushed offset.
+  /// Returns `true` if the download resumed.
+  bool resumeDownload() {
+    if (_phase != UpdatePhase.paused) return false;
+    if (!_client.resumeActiveDownload()) return false;
+    _setState(UpdatePhase.downloading);
+    return true;
+  }
+
   void cancelDownload() {
     _client.cancelActiveOperation();
     _subscription?.cancel();
@@ -137,7 +191,8 @@ final class DesktopUpdateController extends ChangeNotifier {
     if (completer != null && !completer.isCompleted) {
       completer.complete(false);
     }
-    if (_phase == UpdatePhase.downloading) {
+    if (_phase == UpdatePhase.downloading || _phase == UpdatePhase.paused) {
+      _progress = null;
       _setState(UpdatePhase.available);
     }
   }
@@ -190,6 +245,7 @@ final class DesktopUpdateController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _disposed = true;
     cancelDownload();
     _client.dispose();
     super.dispose();

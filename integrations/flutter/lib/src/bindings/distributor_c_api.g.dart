@@ -46,6 +46,7 @@ const int DISTRIBUTOR_PROGRESS_STAGE_APPLYING_DELTA = 2;
 const int DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL = 3;
 const int DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING = 4;
 const int DISTRIBUTOR_PROGRESS_STAGE_COMPLETED = 5;
+const int DISTRIBUTOR_PROGRESS_STAGE_PAUSED = 6;
 
 const int DISTRIBUTOR_CAP_HTTPS = 1 << 0;
 const int DISTRIBUTOR_CAP_SELF_UPDATE = 1 << 1;
@@ -204,6 +205,7 @@ final class distributor_install_info extends ffi.Struct {
   external int auto_update;
   external ffi.Pointer<ffi.Char> cli_name;
   external ffi.Pointer<ffi.Char> cli_bin_dir;
+  external ffi.Pointer<ffi.Char> url_schemes;
 }
 
 final class distributor_update_info extends ffi.Struct {
@@ -426,6 +428,21 @@ external int distributor_operation_pop_progress(
   ffi.Pointer<distributor_progress_info> out_info,
 );
 
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<distributor_operation>)>()
+external int distributor_operation_pause(
+  ffi.Pointer<distributor_operation> operation,
+);
+
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<distributor_operation>)>()
+external int distributor_operation_resume(
+  ffi.Pointer<distributor_operation> operation,
+);
+
+@ffi.Native<ffi.Int32 Function(ffi.Pointer<distributor_operation>)>()
+external int distributor_operation_is_paused(
+  ffi.Pointer<distributor_operation> operation,
+);
+
 @ffi.Native<ffi.Void Function(ffi.Pointer<distributor_operation>)>()
 external void distributor_operation_cancel(
   ffi.Pointer<distributor_operation> operation,
@@ -604,4 +621,208 @@ external int distributor_pop_log(
   ffi.Pointer<ffi.Int32> out_level,
   ffi.Pointer<ffi.Char> buffer,
   int capacity,
+);
+
+const int DISTRIBUTOR_PREFLIGHT_OK = 0;
+const int DISTRIBUTOR_PREFLIGHT_UNSUPPORTED_INSTALL = 1 << 0;
+const int DISTRIBUTOR_PREFLIGHT_INSUFFICIENT_DISK_SPACE = 1 << 1;
+const int DISTRIBUTOR_PREFLIGHT_STAGING_NOT_WRITABLE = 1 << 2;
+const int DISTRIBUTOR_PREFLIGHT_INSTALL_NOT_WRITABLE = 1 << 3;
+const int DISTRIBUTOR_PREFLIGHT_READ_ONLY_FILESYSTEM = 1 << 4;
+const int DISTRIBUTOR_PREFLIGHT_UPDATE_IN_PROGRESS = 1 << 5;
+const int DISTRIBUTOR_PREFLIGHT_INCOMPATIBLE_ARCH = 1 << 6;
+const int DISTRIBUTOR_PREFLIGHT_ALREADY_INSTALLED = 1 << 7;
+
+final class distributor_preflight_options extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+
+  @ffi.Uint32()
+  external int reserved;
+
+  @ffi.Uint64()
+  external int required_bytes;
+
+  @ffi.Uint64()
+  external int extra_margin_bytes;
+}
+
+final class distributor_preflight_result extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+
+  @ffi.Int32()
+  external int ok;
+
+  @ffi.Int32()
+  external int disk_space_ok;
+
+  @ffi.Int32()
+  external int writable;
+
+  @ffi.Int32()
+  external int staging_writable;
+
+  @ffi.Int32()
+  external int install_writable;
+
+  @ffi.Int32()
+  external int requires_elevation;
+
+  @ffi.Int32()
+  external int read_only_filesystem;
+
+  @ffi.Int32()
+  external int update_in_progress;
+
+  @ffi.Uint32()
+  external int issues;
+
+  @ffi.Uint64()
+  external int required_bytes;
+
+  @ffi.Uint64()
+  external int available_bytes;
+
+  @ffi.Uint64()
+  external int shortfall_bytes;
+
+  @ffi.Uint64()
+  external int staging_available_bytes;
+
+  @ffi.Uint64()
+  external int install_available_bytes;
+
+  external ffi.Pointer<ffi.Char> staging_path;
+
+  external ffi.Pointer<ffi.Char> install_path;
+
+  external ffi.Pointer<ffi.Char> message;
+}
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_preflight_options>)>()
+external void distributor_preflight_options_init(
+  ffi.Pointer<distributor_preflight_options> options,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_preflight_result>)>()
+external void distributor_preflight_result_init(
+  ffi.Pointer<distributor_preflight_result> result,
+);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_preflight_result>)>()
+external void distributor_preflight_result_free(
+  ffi.Pointer<distributor_preflight_result> result,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_preflight_options>,
+      ffi.Pointer<distributor_preflight_result>,
+    )>()
+external int distributor_preflight(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_preflight_options> options,
+  ffi.Pointer<distributor_preflight_result> out_result,
+);
+
+const int DISTRIBUTOR_EVENT_CHECK_STARTED = 1;
+const int DISTRIBUTOR_EVENT_CHECK_COMPLETED = 2;
+const int DISTRIBUTOR_EVENT_CHECK_FAILED = 3;
+const int DISTRIBUTOR_EVENT_PREFLIGHT_COMPLETED = 4;
+const int DISTRIBUTOR_EVENT_PREFLIGHT_FAILED = 5;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_STARTED = 6;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_RETRY = 7;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_COMPLETED = 8;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_FAILED = 9;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_CANCELLED = 10;
+const int DISTRIBUTOR_EVENT_VERIFY_STARTED = 11;
+const int DISTRIBUTOR_EVENT_VERIFY_FAILED = 12;
+const int DISTRIBUTOR_EVENT_DELTA_FALLBACK = 13;
+const int DISTRIBUTOR_EVENT_STAGE_STARTED = 14;
+const int DISTRIBUTOR_EVENT_STAGE_COMPLETED = 15;
+const int DISTRIBUTOR_EVENT_APPLY_STARTED = 16;
+const int DISTRIBUTOR_EVENT_APPLY_FAILED = 17;
+const int DISTRIBUTOR_EVENT_HEALTHY_MARKED = 18;
+const int DISTRIBUTOR_EVENT_ROLLBACK_TRIGGERED = 19;
+const int DISTRIBUTOR_EVENT_ROOT_ROTATED = 20;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_PAUSED = 21;
+const int DISTRIBUTOR_EVENT_DOWNLOAD_RESUMED = 22;
+
+final class distributor_event extends ffi.Struct {
+  @ffi.Uint32()
+  external int struct_size;
+
+  @ffi.Int32()
+  external int type;
+
+  @ffi.Int32()
+  external int error_code;
+
+  @ffi.Int32()
+  external int using_delta;
+
+  @ffi.Int32()
+  external int attempt;
+
+  @ffi.Uint32()
+  external int reserved;
+
+  @ffi.Int64()
+  external int timestamp_unix_ms;
+
+  @ffi.Int64()
+  external int native_error;
+
+  @ffi.Uint64()
+  external int duration_ms;
+
+  @ffi.Uint64()
+  external int bytes;
+
+  @ffi.Uint64()
+  external int total_bytes;
+
+  external ffi.Pointer<ffi.Char> version;
+
+  external ffi.Pointer<ffi.Char> from_version;
+
+  external ffi.Pointer<ffi.Char> message;
+}
+
+typedef distributor_event_fn_native = ffi.Void Function(
+  ffi.Pointer<ffi.Void> user_data,
+  ffi.Pointer<distributor_event> event,
+);
+
+@ffi.Native<ffi.Pointer<ffi.Char> Function(ffi.Int32)>()
+external ffi.Pointer<ffi.Char> distributor_event_type_name(int event_type);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_event>)>()
+external void distributor_event_init(ffi.Pointer<distributor_event> event);
+
+@ffi.Native<ffi.Void Function(ffi.Pointer<distributor_event>)>()
+external void distributor_event_free(ffi.Pointer<distributor_event> event);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<distributor_event>,
+    )>()
+external int distributor_pop_event(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<distributor_event> out_event,
+);
+
+@ffi.Native<
+    ffi.Int32 Function(
+      ffi.Pointer<distributor_context>,
+      ffi.Pointer<ffi.NativeFunction<distributor_event_fn_native>>,
+      ffi.Pointer<ffi.Void>,
+    )>()
+external int distributor_set_event_callback(
+  ffi.Pointer<distributor_context> context,
+  ffi.Pointer<ffi.NativeFunction<distributor_event_fn_native>> callback,
+  ffi.Pointer<ffi.Void> user_data,
 );

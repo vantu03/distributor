@@ -4,7 +4,7 @@ Distributor provides two layered packages that never link a second copy of
 Native Core and never bundle CLI/packaging tools into end-user apps:
 
 1. **`bindings/dart` (`package:distributor`)** — Pure Dart FFI + Dart Native
-   Assets package binding `libdistributor` (`@ffi.Native`, ABI v1, 45 symbols).
+   Assets package binding `libdistributor` (`@ffi.Native`, ABI v1, 57 symbols).
    Works in command-line Dart apps and server tools without Flutter.
 2. **`integrations/flutter` (`package:distributor_flutter`)** — Self-contained
    Flutter package with **100% self-managed UI control**, resolving the
@@ -34,14 +34,73 @@ computed directly by Distributor's C++ `ProgressTracker`:
 | `totalBytes` | `int` | Total bytes for the active stage, or `0` if `Content-Length` is unknown (`isIndeterminate == true`) |
 | `resumedBytes` | `int` | Bytes already present on disk before HTTP Range resume (never inflates `bytesPerSecond`) |
 | `bytesPerSecond` | `double` | Smoothed real wire throughput over a 2 s monotonic sliding window (`0.0` before enough samples or during stalls) |
-| `elapsed` | `Duration` | Monotonic elapsed time since the update download started |
-| `remainingSeconds` | `double?` | ETA in seconds when `totalBytes > 0` and enough wire throughput samples exist; `null` otherwise |
-| `stage` | `DownloadStage` | `downloading`, `verifying`, `applyingDelta`, `fallingBackToFull`, `extracting`, `completed` |
+| `elapsed` | `Duration` | Active monotonic elapsed time since download started (excludes paused intervals) |
+| `remainingSeconds` | `double?` | ETA in seconds when `totalBytes > 0` and enough wire throughput samples exist; `null` otherwise or when paused |
+| `stage` | `DownloadStage` | `downloading`, `paused`, `verifying`, `applyingDelta`, `fallingBackToFull`, `extracting`, `completed` |
 | `usingDelta` | `bool` | `true` while processing `.distdelta`, automatically flips to `false` on `fallingBackToFull` |
 
 `DownloadStage.completed` is emitted **only after** download, SHA-256 + Ed25519
 verification, delta patching or archive extraction, and atomic state commit all
 succeed — never when HTTP transfer finishes early.
+
+## Cooperative Download Pause & Resume
+
+`DesktopUpdateController` exposes `pauseDownload()`, `resumeDownload()`,
+`isPaused`, `canPause`, `canResume`, and `UpdatePhase.paused` (backed by
+`client.pauseActiveDownload()`, `client.resumeActiveDownload()`, and
+`client.isDownloadPaused`):
+
+- **Clean socket release:** Pausing flushes the `.partial` file to disk, closes
+  the HTTP/TCP connection (preventing CDN idle timeouts and consuming 0% CPU),
+  emits `DownloadStage.paused` (`bytesPerSecond == 0.0`, `remainingSeconds == null`)
+  plus `DistributorEventType.downloadPaused`, and freezes active `elapsed`.
+- **Automatic HTTP Range resume:** Resuming emits
+  `DistributorEventType.downloadResumed` and opens a fresh `Range: bytes=<offset>-`
+  request (falling back gracefully to a full `200 OK` restart if the server
+  ignores Range), excluding already-downloaded `resumedBytes` from wire speed.
+- **Cancel-safe while paused:** Calling `controller.cancelDownload()` while
+  paused wakes Core immediately, preserves `.partial` on disk for a later
+  attempt, and transitions cleanly back to `UpdatePhase.available`.
+
+## Pre-Download Preflight Check (`PreflightResult` & `PreflightIssue`)
+
+Call `controller.runPreflight()` (or `client.preflight()`) after checking or
+evaluating an update so your UI can surface disk-space or permission warnings
+before downloading:
+
+- **Disk space:** Checks available user-accessible space on both staging and
+  target volumes, automatically subtracting any existing `.partial` resume file,
+  and exposes `requiredBytes`, `availableBytes`, `shortfallBytes`, and
+  `diskSpaceOk`.
+- **Write permissions & elevation:** Performs a real atomic probe on staging
+  and installation directories across Linux, macOS, and Windows (including NTFS
+  ACLs and read-only mounts). Reports `stagingWritable`, `installWritable`,
+  `readOnlyFilesystem`, `requiresElevation` (`osascript` / `pkexec`), and
+  `updateInProgress`.
+- **Structured issues (`Set<PreflightIssue>`):** `unsupportedInstall`,
+  `insufficientDiskSpace`, `stagingNotWritable`, `installNotWritable`,
+  `readOnlyFilesystem`, `updateInProgress`, `incompatibleArch`,
+  `alreadyInstalled`.
+- **Automatic fail-fast in `downloadUpdate()`:** Even if the app skips calling
+  `runPreflight()`, Core runs it before opening any HTTP connection and fails
+  immediately with `DistributorException.isDiskFull` or `.isPermissionDenied`.
+
+## Structured Update Events (`DistributorEvent` & `controller.events`)
+
+Listen to `controller.events` (or `client.events` / `DistributorClientOptions(onEvent: ...)`)
+to observe structured Core lifecycle events with typed error codes, native OS/HTTP
+error numbers (e.g., HTTP `503`), retry attempt counts, durations, and delta fallback
+reasons — ready to forward directly to Firebase Analytics or Sentry:
+
+```dart
+controller.events.listen((event) {
+  // Forward directly to Firebase Analytics / Sentry:
+  analytics.logEvent(
+    name: 'distributor_${event.typeName}',
+    parameters: event.toAnalyticsMap(),
+  );
+});
+```
 
 ## Native Assets Resolution Order (`hook/build.dart`)
 
@@ -73,6 +132,8 @@ assets:
 - **Auto-update is OFF by default** (`autoUpdate == false`).
 - **User data isolation:** `client.getUserPaths()` (or `DistributorClient.getUserPathsForApp(appId)`) returns `dataDir`, `configDir`, and `cacheDir` guaranteed outside `installRoot` so databases/projects/cache survive updates and uninstalls.
 - **Optional CLI discovery:** `controller.cliName` and `controller.cliBinDir` expose the installed CLI command name and `<install_root>/bin` shim directory (empty when the app ships no CLI), allowing Settings UIs on Windows to offer a Copy PATH button without mutating `HKCU\Environment\Path`.
+- **Custom URL Schemes (Deep Linking):** Declare `app.url_schemes: [myapp]` in `distributor.yaml` (or pass `--url-scheme myapp` to `dart run distributor_flutter:distributor package`). Distributor automatically registers per-user Windows `HKCU\Software\Classes\<scheme>` protocol handlers (ownership-safe on uninstall/upgrade), injects `CFBundleURLTypes` into macOS `.app/Contents/Info.plist`, and emits `MimeType=x-scheme-handler/<scheme>;` + `update-desktop-database` on Linux (`-setup`, `.deb`, `.rpm`, `AppImage`). `distributor-launcher` forwards deep-link URLs (`myapp://open/123`) directly to your Flutter app's `main(List<String> args)` (or packages like `app_links`), and your UI can inspect registered schemes at runtime via `controller.urlSchemes` (`client.getInstallInfo().urlSchemes`).
+- **Custom Install Directory:** Desktop `-setup` installers let users choose a custom install folder via native OS folder pickers (or `--install-dir DIR`, configurable via `install.allow_custom_dir` and `install.default_dir` in `distributor.yaml`), while keeping user data strictly isolated in `controller.userPaths` and automatically running preflight/updates/uninstall against the custom `controller.installInfo.installRoot`.
 - **Direct desktop in-app self-updates & check-only fallback:** Windows `-setup.exe`, macOS `.app` bundles (`.dmg`/`.pkg`/`.zip`), and Linux `-setup`, portable `.tar.zst`, and Distributor `.deb`/`.rpm` installs all support signed `.distdelta` / `.distpkg` in-app updates with rollback. Non-installer platforms (iOS, Android, Web, stores, read-only mounts, `AppTranslocation`, unmanaged dev builds) still report `hasUpdate`, `latestVersion`, and `downloadUrl` with `inAppInstallSupported == false` and **never** open URLs or render UI.
 
 ```dart

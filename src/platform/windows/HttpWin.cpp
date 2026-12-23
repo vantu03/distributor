@@ -167,6 +167,7 @@ Result<long> winhttp_stream(
     std::uint64_t received = 0;
     for (;;) {
         DIST_TRY(cancel.check());
+        if (cancel.paused()) return fail(Errc::cancelled, "download paused");
         DWORD avail = 0;
         if (!::WinHttpQueryDataAvailable(req.h, &avail)) {
             return std::unexpected(winhttp_error("WinHttpQueryDataAvailable", ::GetLastError()));

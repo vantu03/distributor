@@ -40,7 +40,7 @@ if(WIN32)
     set_target_properties(distributor-launcher PROPERTIES WIN32_EXECUTABLE ON)
     set_target_properties(distributor-updater PROPERTIES WIN32_EXECUTABLE ON)
     target_link_libraries(distributor-launcher PRIVATE shell32 user32)
-    target_link_libraries(distributor-updater PRIVATE shell32 user32 comctl32)
+    target_link_libraries(distributor-updater PRIVATE shell32 user32 comctl32 ole32)
     target_link_libraries(distributor-cli-shim PRIVATE shell32)
 
     distributor_apply_win_metadata(distributor-launcher "Distributor Application Launcher" "distributor-launcher.exe")

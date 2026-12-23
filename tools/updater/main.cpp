@@ -88,6 +88,82 @@ void report_gui_error(bool quiet, std::string_view title, std::string_view heade
 }
 
 #if defined(__APPLE__)
+bool is_macos_gui_session(bool quiet) {
+    if (quiet || ::isatty(STDOUT_FILENO)) return false;
+    const auto no_gui = platform::env("DISTRIBUTOR_NO_GUI");
+    return !(no_gui && (*no_gui == "1" || *no_gui == "true"));
+}
+
+enum class MacLocationChoice { install, change_folder, cancel };
+
+MacLocationChoice show_macos_install_location_dialog(std::string_view title, std::string_view body,
+                                                     std::string_view ok_label, bool allow_custom_dir,
+                                                     bool can_install) {
+    process::SpawnOptions o;
+    o.executable = "/usr/bin/osascript";
+    if (can_install && allow_custom_dir) {
+        o.args = {"-e", "on run argv",
+                  "-e", "set r to display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"Cancel\", \"Change Folder...\", (item 3 of argv)} default button (item 3 of argv) cancel button \"Cancel\"",
+                  "-e", "return button returned of r",
+                  "-e", "end run",
+                  "--", std::string(title), std::string(body), std::string(ok_label)};
+    } else if (!can_install && allow_custom_dir) {
+        o.args = {"-e", "on run argv",
+                  "-e", "set r to display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"Cancel\", \"Change Folder...\"} default button \"Change Folder...\" cancel button \"Cancel\"",
+                  "-e", "return button returned of r",
+                  "-e", "end run",
+                  "--", std::string(title), std::string(body)};
+    } else if (!can_install) {
+        report_gui_error(false, title, title, body);
+        return MacLocationChoice::cancel;
+    } else {
+        o.args = {"-e", "on run argv",
+                  "-e", "set r to display dialog (item 2 of argv) with title (item 1 of argv) buttons {\"Cancel\", (item 3 of argv)} default button (item 3 of argv) cancel button \"Cancel\"",
+                  "-e", "return button returned of r",
+                  "-e", "end run",
+                  "--", std::string(title), std::string(body), std::string(ok_label)};
+    }
+    auto cap = process::run_capture(o, 4096);
+    if (!cap || cap->exit_code != 0) return MacLocationChoice::cancel;
+    std::string btn = cap->stdout_text;
+    while (!btn.empty() && (btn.back() == '\n' || btn.back() == '\r')) btn.pop_back();
+    if (btn == "Change Folder...") return MacLocationChoice::change_folder;
+    if (btn == ok_label) return MacLocationChoice::install;
+    return MacLocationChoice::cancel;
+}
+
+std::optional<std::filesystem::path> pick_macos_folder(std::string_view prompt,
+                                                       const std::filesystem::path& initial_dir) {
+    std::filesystem::path start = initial_dir;
+    std::error_code ec;
+    while (!start.empty() && !std::filesystem::is_directory(start, ec)) {
+        const auto parent = start.parent_path();
+        if (parent == start) break;
+        start = parent;
+    }
+    process::SpawnOptions o;
+    o.executable = "/usr/bin/osascript";
+    if (!start.empty() && std::filesystem::is_directory(start, ec)) {
+        o.args = {"-e", "on run argv",
+                  "-e", "set f to choose folder with prompt (item 1 of argv) default location (POSIX file (item 2 of argv))",
+                  "-e", "return POSIX path of f",
+                  "-e", "end run",
+                  "--", std::string(prompt), start.string()};
+    } else {
+        o.args = {"-e", "on run argv",
+                  "-e", "set f to choose folder with prompt (item 1 of argv)",
+                  "-e", "return POSIX path of f",
+                  "-e", "end run",
+                  "--", std::string(prompt)};
+    }
+    auto cap = process::run_capture(o, 32u << 10);
+    if (!cap || cap->exit_code != 0) return std::nullopt;
+    std::string chosen = cap->stdout_text;
+    while (!chosen.empty() && (chosen.back() == '\n' || chosen.back() == '\r')) chosen.pop_back();
+    if (chosen.empty()) return std::nullopt;
+    return std::filesystem::path(chosen);
+}
+
 std::string shell_single_quote(std::string_view s) {
     std::string out = "'";
     for (const char c : s) {
@@ -163,6 +239,18 @@ Result<> swap_macos_bundle_in_place(const std::filesystem::path& staged_app, con
                                                  fs::to_utf8(target_app));
     }
     return {};
+}
+
+void refresh_macos_launch_services(const std::filesystem::path& app_bundle) {
+    static constexpr const char* lsregister =
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(lsregister, ec)) {
+        process::SpawnOptions o;
+        o.executable = lsregister;
+        o.args = {"-f", app_bundle.string()};
+        (void)process::run(o);
+    }
 }
 #endif
 
@@ -412,6 +500,7 @@ int apply(const tools::Args& args, const std::filesystem::path& self) {
                         rc = failed;
                         return;
                     }
+                    refresh_macos_launch_services(*target_path);
 #elif defined(__linux__)
                     // Preserve & update package-manager install.json inside /opt/<app_id> when present.
                     const core::Layout target_layout{*target_path};
@@ -497,11 +586,13 @@ int apply(const tools::Args& args, const std::filesystem::path& self) {
                                     rc = failed;
                                     return;
                                 }
+                                refresh_macos_launch_services(installed_app);
                             }
                             break;
                         }
                     }
 #endif
+                    const std::vector<std::string> previous_schemes = state->url_schemes;
                     if (auto activated = core::activate_pending(*state, layout); !activated) {
                         error_header = std::format("Could not activate {} {}.", app_name, *state->pending);
                         error_details = activated.error().describe();
@@ -515,6 +606,29 @@ int apply(const tools::Args& args, const std::filesystem::path& self) {
                         error_details = saved.error().describe();
                         rc = failed;
                         return;
+                    }
+                    if (state->desktop_integrated) {
+                        core::integration::DesktopEntry entry;
+                        entry.app_id = state->app_id;
+                        entry.name = state->app_name.empty() ? state->app_id : state->app_name;
+                        entry.launcher = layout.launcher(state->launcher);
+                        entry.uninstaller = layout.updater();
+                        entry.version = state->current;
+                        entry.publisher = state->publisher;
+                        entry.url_schemes = state->url_schemes;
+                        entry.previous_url_schemes = previous_schemes;
+                        const auto ver_dir = layout.version_dir(state->current);
+                        if (!state->icon.empty()) {
+                            if (auto ok_icon = package::validate_relative_path(state->icon, state->os); ok_icon) {
+                                const auto icon_cand = ver_dir / fs::from_utf8(state->icon);
+                                std::error_code iec;
+                                if (std::filesystem::is_regular_file(icon_cand, iec)) entry.icon = icon_cand;
+                            }
+                        }
+                        if (auto sz = fs::directory_size(ver_dir); sz) entry.estimated_size = *sz;
+                        if (auto reg = core::integration::register_application(entry); !reg) {
+                            log->warn("desktop integration refresh failed: " + reg.error().describe());
+                        }
                     }
                     log->info("activated version " + state->current);
                 }
@@ -715,14 +829,18 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
     if (args.flag("help")) {
         std::printf(
             "Usage: %s [options]\n"
-            "  --root DIR       Install into DIR instead of the default per-user directory\n"
-            "  --quiet          Run without interactive dialogs or progress output\n"
-            "  --silent         Alias for --quiet\n"
-            "  --launch         Launch the application after installing\n"
-            "  --no-launch      Do not launch the application after installing\n"
-            "  --no-desktop     Skip desktop/Start Menu shortcut registration\n"
-            "  --no-cli         Skip optional CLI installation\n"
-            "  --verbose        Print detailed installation logs\n",
+            "  --root DIR         Install into DIR instead of the default per-user directory\n"
+            "  --install-dir DIR  Alias for --root DIR\n"
+            "  --dir DIR          Alias for --root DIR\n"
+            "  --yes              Skip interactive install-location confirmation prompts\n"
+            "  --quiet            Run without interactive dialogs or progress output\n"
+            "  --silent           Alias for --quiet\n"
+            "  --launch           Launch the application after installing\n"
+            "  --no-launch        Do not launch the application after installing\n"
+            "  --no-desktop       Skip desktop/Start Menu shortcut registration\n"
+            "  --no-cli           Skip optional CLI installation\n"
+            "  --no-url-schemes   Skip custom URL scheme (deep link) registration\n"
+            "  --verbose          Print detailed installation logs\n",
             fs::to_utf8(self.filename()).c_str());
         return ok;
     }
@@ -758,6 +876,8 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
     const std::string app_id = config.value("app_id", std::string());
     const std::string app_name = config.value("name", std::string("Application"));
     const std::string app_version = config.value("version", std::string());
+    const bool allow_custom_dir = config.value("allow_custom_dir", true);
+    const std::string default_install_dir_tmpl = config.value("default_install_dir", std::string());
     const std::string title = std::format("{} Setup", app_name);
 
     core::InstallOptions o;
@@ -772,6 +892,15 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
     if (const auto cld = args.value("cli-link-dir")) o.cli_link_dir = fs::from_utf8(*cld);
     o.icon = config.value("icon", std::string());
     o.publisher = config.value("publisher", std::string());
+    if (args.flag("no-url-schemes")) {
+        o.url_schemes = std::vector<std::string>{};
+    } else if (const auto us = config.find("url_schemes"); us != config.end() && us->is_array()) {
+        std::vector<std::string> raw_schemes;
+        for (const auto& item : *us) {
+            if (item.is_string()) raw_schemes.push_back(item.get<std::string>());
+        }
+        o.url_schemes = std::move(raw_schemes);
+    }
     o.launcher_binary = temp / core::executable_name("distributor-launcher");
     if (o.install_cli && !o.cli_entry.empty()) {
         const auto shim = temp / core::executable_name(core::cli_shim_basename);
@@ -781,35 +910,106 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
     o.updater_binary_size = loc.payload_offset;  // strip the payload from the installed copy
     o.desktop_integration = !args.flag("no-desktop");
     o.logger = log;
-    if (const auto r = args.value("root")) o.install_root = fs::from_utf8(*r);
 
-    // Check existing installation before running interactive GUI so reinstalling
-    // the exact same version shows a helpful Repair / Open Folder / Cancel dialog.
-    [[maybe_unused]] bool is_upgrade = false;
-    if (!app_id.empty()) {
-        std::optional<std::filesystem::path> probe_root = o.install_root;
-        if (!probe_root) {
-            if (auto def = core::default_install_root(app_id)) probe_root = *def;
+    std::optional<std::string> explicit_root_arg = args.value("root");
+    if (!explicit_root_arg) explicit_root_arg = args.value("install-dir");
+    if (!explicit_root_arg) explicit_root_arg = args.value("dir");
+    if (explicit_root_arg) {
+        if (auto expanded = core::expand_install_dir_template(*explicit_root_arg, app_id, app_name); expanded) {
+            o.install_root = *expanded;
+        } else {
+            o.install_root = fs::from_utf8(*explicit_root_arg);
         }
-        if (probe_root) {
-            const core::Layout probe_layout{*probe_root};
-            if (auto existing = core::load_state(probe_layout); existing && existing->app_id == app_id) {
-                const auto cur_v = Version::parse(existing->current);
-                const auto new_v = Version::parse(app_version);
-                if (cur_v && new_v && *new_v > *cur_v) {
-                    is_upgrade = true;
-                }
+    }
+
+    // Estimate required disk space from the embedded signed manifest so the
+    // location dialog displays accurate requirements before extraction begins.
+    std::uint64_t required_bytes = 0;
+    if (auto parsed_root = package::verify_initial_root(*root_text); parsed_root) {
+        if (auto pkg_m = package::read_manifest(o.package, *parsed_root); pkg_m) {
+            required_bytes = pkg_m->total_bytes() + (4ull << 20);
+        }
+    }
+
+    // Resolve the initial target directory: explicit CLI arg -> existing
+    // discovered installation (including prior custom dirs) -> setup.json
+    // default_install_dir template -> OS default_install_root(app_id).
+    std::filesystem::path candidate_dir;
+    if (o.install_root) {
+        candidate_dir = *o.install_root;
+    } else if (!app_id.empty()) {
+        if (auto existing_root = core::discover_installed_root(app_id); existing_root) {
+            candidate_dir = *existing_root;
+        } else if (!default_install_dir_tmpl.empty()) {
+            if (auto expanded = core::expand_install_dir_template(default_install_dir_tmpl, app_id, app_name); expanded) {
+                candidate_dir = *expanded;
+            }
+        }
+        if (candidate_dir.empty()) {
+            if (auto def = core::default_install_root(app_id)) candidate_dir = *def;
+        }
+    }
+
+    [[maybe_unused]] auto format_bytes_short = [](std::uint64_t bytes) -> std::string {
+        constexpr double kMiB = 1024.0 * 1024.0;
+        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+        if (static_cast<double>(bytes) >= kGiB) return std::format("{:.1f} GB", static_cast<double>(bytes) / kGiB);
+        if (static_cast<double>(bytes) >= kMiB) return std::format("{:.1f} MB", static_cast<double>(bytes) / kMiB);
+        return std::format("{:.0f} KB", std::max(1.0, static_cast<double>(bytes) / 1024.0));
+    };
+
+    const bool skip_prompt = quiet || args.flag("yes") || explicit_root_arg.has_value();
+    [[maybe_unused]] bool is_upgrade = false;
+    bool open_location_picker = false;
+    bool confirmed_already_installed = false;
+
+    if (!app_id.empty() && !candidate_dir.empty()) {
+        const core::Layout probe_layout{candidate_dir};
+        if (auto existing = core::load_state(probe_layout); existing && existing->app_id == app_id) {
+            const auto cur_v = Version::parse(existing->current);
+            const auto new_v = Version::parse(app_version);
+            if (cur_v && new_v && *new_v > *cur_v) {
+                is_upgrade = true;
+            } else if (!skip_prompt && cur_v && new_v && *new_v <= *cur_v) {
 #if defined(_WIN32)
-                else if (use_win_gui(quiet) && !o.install_root && cur_v && new_v && *new_v <= *cur_v) {
-                    const auto choice =
-                        updater_gui::show_already_installed_dialog(app_name, existing->current, *probe_root);
-                    if (choice != updater_gui::AlreadyInstalledChoice::repair) return ok;
+                if (use_win_gui(quiet)) {
+                    const auto choice = updater_gui::show_already_installed_dialog(
+                        app_name, existing->current, candidate_dir, allow_custom_dir);
+                    if (choice == updater_gui::AlreadyInstalledChoice::change_folder) {
+                        open_location_picker = true;
+                    } else if (choice == updater_gui::AlreadyInstalledChoice::repair) {
+                        confirmed_already_installed = true;
+                    } else {
+                        return ok;
+                    }
                 }
 #elif defined(__linux__)
-                else if (!quiet && linux_gui::is_gui_session() && !o.install_root && cur_v && new_v && *new_v <= *cur_v) {
-                    if (!linux_gui::confirm(
-                            title, std::format("{} {} is already installed at:\n{}\n\nDo you want to repair or reinstall it?",
-                                               app_name, existing->current, fs::to_utf8(*probe_root)))) {
+                if (linux_gui::is_gui_session()) {
+                    const std::string msg = std::format(
+                        "{} {} is already installed at:\n{}\n\nDo you want to repair or reinstall it?",
+                        app_name, existing->current, fs::to_utf8(candidate_dir));
+                    const auto choice = linux_gui::show_install_location_dialog(
+                        title, msg, "Repair / Reinstall", allow_custom_dir, true);
+                    if (choice == linux_gui::InstallLocationChoice::change_folder) {
+                        open_location_picker = true;
+                    } else if (choice == linux_gui::InstallLocationChoice::install) {
+                        confirmed_already_installed = true;
+                    } else {
+                        return ok;
+                    }
+                }
+#elif defined(__APPLE__)
+                if (is_macos_gui_session(quiet)) {
+                    const std::string msg = std::format(
+                        "{} {} is already installed at:\n{}\n\nDo you want to repair or reinstall it?",
+                        app_name, existing->current, fs::to_utf8(candidate_dir));
+                    const auto choice = show_macos_install_location_dialog(
+                        title, msg, "Repair / Reinstall", allow_custom_dir, true);
+                    if (choice == MacLocationChoice::change_folder) {
+                        open_location_picker = true;
+                    } else if (choice == MacLocationChoice::install) {
+                        confirmed_already_installed = true;
+                    } else {
                         return ok;
                     }
                 }
@@ -817,6 +1017,132 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
             }
         }
     }
+
+    // Interactive install-location chooser (shown on GUI double-click unless
+    // --quiet/--yes/--root/--install-dir was passed, user already confirmed
+    // Repair, or allow_custom_dir is false).
+    const bool show_location_ui =
+        !skip_prompt && !confirmed_already_installed && !candidate_dir.empty() &&
+        (allow_custom_dir || open_location_picker);
+    if (show_location_ui) {
+#if defined(_WIN32)
+        if (use_win_gui(quiet)) {
+            if (open_location_picker) {
+                if (auto picked = updater_gui::browse_for_folder(candidate_dir, std::format("Choose Installation Folder for {}", app_name))) {
+                    candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                }
+            }
+            for (;;) {
+                const auto check = core::validate_install_root(candidate_dir, app_id, required_bytes);
+                if (!check.normalized_path.empty()) candidate_dir = check.normalized_path;
+                bool target_upgrade = false;
+                if (check.existing_same_app) {
+                    const auto cv = Version::parse(check.existing_version);
+                    const auto nv = Version::parse(app_version);
+                    target_upgrade = (cv && nv && *nv > *cv);
+                }
+                const auto choice = updater_gui::show_install_location_dialog(
+                    app_name, app_version, candidate_dir, required_bytes, check.available_bytes, target_upgrade,
+                    allow_custom_dir, check.ok ? std::string_view{} : std::string_view(check.message));
+                if (choice == updater_gui::InstallLocationChoice::install && check.ok) {
+                    is_upgrade = target_upgrade;
+                    break;
+                }
+                if (choice == updater_gui::InstallLocationChoice::change_folder && allow_custom_dir) {
+                    if (auto picked = updater_gui::browse_for_folder(
+                            candidate_dir, std::format("Choose Installation Folder for {}", app_name))) {
+                        candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                    }
+                    continue;
+                }
+                return ok;
+            }
+        }
+#elif defined(__linux__)
+        if (linux_gui::is_gui_session() &&
+            (linux_gui::find_on_path("zenity") || linux_gui::find_on_path("kdialog"))) {
+            if (open_location_picker) {
+                if (auto picked = linux_gui::pick_directory(
+                        std::format("Choose Installation Folder for {}", app_name), candidate_dir)) {
+                    candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                }
+            }
+            for (;;) {
+                const auto check = core::validate_install_root(candidate_dir, app_id, required_bytes);
+                if (!check.normalized_path.empty()) candidate_dir = check.normalized_path;
+                bool target_upgrade = false;
+                if (check.existing_same_app) {
+                    const auto cv = Version::parse(check.existing_version);
+                    const auto nv = Version::parse(app_version);
+                    target_upgrade = (cv && nv && *nv > *cv);
+                }
+                std::string body = std::format("{} {} will be installed to:\n{}", app_name, app_version,
+                                               fs::to_utf8(candidate_dir));
+                if (required_bytes > 0 || check.available_bytes > 0) {
+                    body += std::format("\n\nSpace required: {}   |   Available: {}",
+                                        format_bytes_short(required_bytes), format_bytes_short(check.available_bytes));
+                }
+                if (!check.ok) body += std::format("\n\nCannot install here:\n{}", check.message);
+                const auto choice = linux_gui::show_install_location_dialog(
+                    title, body, target_upgrade ? "Update" : "Install", allow_custom_dir, check.ok);
+                if (choice == linux_gui::InstallLocationChoice::install && check.ok) {
+                    is_upgrade = target_upgrade;
+                    break;
+                }
+                if (choice == linux_gui::InstallLocationChoice::change_folder && allow_custom_dir) {
+                    if (auto picked = linux_gui::pick_directory(
+                            std::format("Choose Installation Folder for {}", app_name), candidate_dir)) {
+                        candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                    }
+                    continue;
+                }
+                return ok;
+            }
+        }
+#elif defined(__APPLE__)
+        if (is_macos_gui_session(quiet)) {
+            if (open_location_picker) {
+                if (auto picked = pick_macos_folder(
+                        std::format("Choose Installation Folder for {}", app_name), candidate_dir)) {
+                    candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                }
+            }
+            for (;;) {
+                const auto check = core::validate_install_root(candidate_dir, app_id, required_bytes);
+                if (!check.normalized_path.empty()) candidate_dir = check.normalized_path;
+                bool target_upgrade = false;
+                if (check.existing_same_app) {
+                    const auto cv = Version::parse(check.existing_version);
+                    const auto nv = Version::parse(app_version);
+                    target_upgrade = (cv && nv && *nv > *cv);
+                }
+                std::string body = std::format("{} {} will be installed to:\n{}", app_name, app_version,
+                                               fs::to_utf8(candidate_dir));
+                if (required_bytes > 0 || check.available_bytes > 0) {
+                    body += std::format("\n\nSpace required: {}   |   Available: {}",
+                                        format_bytes_short(required_bytes), format_bytes_short(check.available_bytes));
+                }
+                if (!check.ok) body += std::format("\n\nCannot install here:\n{}", check.message);
+                const auto choice = show_macos_install_location_dialog(
+                    title, body, target_upgrade ? "Update" : "Install", allow_custom_dir, check.ok);
+                if (choice == MacLocationChoice::install && check.ok) {
+                    is_upgrade = target_upgrade;
+                    break;
+                }
+                if (choice == MacLocationChoice::change_folder && allow_custom_dir) {
+                    if (auto picked = pick_macos_folder(
+                            std::format("Choose Installation Folder for {}", app_name), candidate_dir)) {
+                        candidate_dir = core::resolve_chosen_install_root(*picked, app_id, app_name);
+                    }
+                    continue;
+                }
+                return ok;
+            }
+        }
+#endif
+    }
+
+    if (!candidate_dir.empty()) o.install_root = candidate_dir;
 
     CancelToken cancel;
     Result<core::InstallResult> result = fail(Errc::internal, "installation did not run");
@@ -901,7 +1227,7 @@ int setup(const tools::Args& args, const std::filesystem::path& self, const pack
     }
     const bool auto_launch = args.flag("launch")
 #if defined(_WIN32) || defined(__linux__)
-                             || (!quiet && !args.flag("no-launch") && args.value("root") == std::nullopt &&
+                             || (!quiet && !args.flag("no-launch") && !explicit_root_arg.has_value() &&
                                  args.positional().empty()
 #if defined(__linux__)
                                  && linux_gui::is_gui_session()
@@ -955,8 +1281,9 @@ int run_updater(int argc, char** argv) {
         report(bundle.error().describe());
         return failed;
     }
-    const std::set<std::string> flags = {"restart", "quiet", "silent", "verbose", "no-desktop", "keep-desktop",
-                                         "no-cli",  "launch", "no-launch", "help"};
+    const std::set<std::string> flags = {"restart",        "quiet",      "silent", "verbose",   "no-desktop",
+                                         "keep-desktop",   "no-cli",     "no-url-schemes", "yes", "launch",
+                                         "no-launch",      "help"};
     if (*bundle) {
         tools::Args args(argc, argv, 1, flags);
         return setup(args, *self, **bundle);

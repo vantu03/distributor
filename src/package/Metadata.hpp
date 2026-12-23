@@ -154,4 +154,13 @@ void sign_server_manifest_platform(const ServerManifest& manifest, std::string_v
 [[nodiscard]] bool is_valid_channel(std::string_view channel) noexcept;
 [[nodiscard]] bool is_hex_sha256(std::string_view s) noexcept;
 
+// RFC 3986 §3.1 custom URL scheme helpers (length 2..64, [a-z][a-z0-9+.-]*,
+// rejecting OS/browser-reserved schemes such as http, https, file, mailto,
+// javascript, ms-settings, etc. to prevent protocol hijacking).
+[[nodiscard]] bool is_reserved_url_scheme(std::string_view lowercase_scheme) noexcept;
+[[nodiscard]] bool is_valid_url_scheme(std::string_view scheme) noexcept;
+[[nodiscard]] Result<std::vector<std::string>> normalize_url_schemes(const std::vector<std::string>& raw);
+[[nodiscard]] std::string join_url_schemes(const std::vector<std::string>& schemes, char sep = ',');
+[[nodiscard]] std::vector<std::string> split_url_schemes(std::string_view joined, char sep = ',');
+
 }  // namespace distributor::package

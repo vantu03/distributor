@@ -10,6 +10,27 @@ if(WIN32)
     set_tests_properties(distributor.progress PROPERTIES
         ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
 endif()
+distributor_add_test(NAME preflight SOURCES PreflightTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "unit;abi;integration")
+set_target_properties(distributor_test_preflight PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+if(WIN32)
+    target_link_libraries(distributor_test_preflight PRIVATE ws2_32)
+    set_tests_properties(distributor.preflight PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+endif()
+distributor_add_test(NAME events SOURCES EventsTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "unit;abi;integration")
+set_target_properties(distributor_test_events PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+if(WIN32)
+    target_link_libraries(distributor_test_events PRIVATE ws2_32)
+    set_tests_properties(distributor.events PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+endif()
+distributor_add_test(NAME pause_resume SOURCES PauseResumeTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "unit;abi;integration")
+set_target_properties(distributor_test_pause_resume PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+if(WIN32)
+    target_link_libraries(distributor_test_pause_resume PRIVATE ws2_32)
+    set_tests_properties(distributor.pause_resume PROPERTIES
+        ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+endif()
 distributor_add_test(NAME c_api SOURCES CApiTests.cpp LIBS Distributor::Core Distributor::Distributor LABELS "abi;integration")
 set_target_properties(distributor_test_c_api PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
 if(WIN32)
@@ -53,6 +74,28 @@ if(DISTRIBUTOR_BUILD_CLI)
     target_compile_definitions(distributor_test_cli_shim PRIVATE
         DISTRIBUTOR_TEST_BIN_DIR="${PROJECT_BINARY_DIR}/bin")
     add_dependencies(distributor_test_cli_shim distributor distributor-launcher distributor-cli-shim distributor-updater)
+    distributor_add_test(NAME url_schemes SOURCES UrlSchemesTests.cpp
+        LIBS Distributor::Core Distributor::Packagers Distributor::Distributor LABELS "unit;e2e;url_schemes")
+    set_target_properties(distributor_test_url_schemes PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+    target_compile_definitions(distributor_test_url_schemes PRIVATE
+        DISTRIBUTOR_TEST_BIN_DIR="${PROJECT_BINARY_DIR}/bin")
+    add_dependencies(distributor_test_url_schemes distributor distributor-launcher distributor-updater)
+    if(WIN32)
+        target_link_libraries(distributor_test_url_schemes PRIVATE advapi32)
+        set_tests_properties(distributor.url_schemes PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+    endif()
+    distributor_add_test(NAME custom_install_dir SOURCES CustomInstallDirTests.cpp
+        LIBS Distributor::Core Distributor::Distributor nlohmann_json::nlohmann_json LABELS "unit;e2e;custom_dir")
+    set_target_properties(distributor_test_custom_install_dir PROPERTIES BUILD_RPATH "$<TARGET_FILE_DIR:distributor_c_api>")
+    target_compile_definitions(distributor_test_custom_install_dir PRIVATE
+        DISTRIBUTOR_TEST_BIN_DIR="${PROJECT_BINARY_DIR}/bin")
+    add_dependencies(distributor_test_custom_install_dir distributor distributor-launcher distributor-updater)
+    if(WIN32)
+        target_link_libraries(distributor_test_custom_install_dir PRIVATE advapi32)
+        set_tests_properties(distributor.custom_install_dir PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:distributor_c_api>")
+    endif()
     distributor_add_test(NAME e2e SOURCES EndToEndTests.cpp LIBS Distributor::Core LABELS "e2e;reliability")
     if(WIN32)
         target_link_libraries(distributor_test_e2e PRIVATE ws2_32)

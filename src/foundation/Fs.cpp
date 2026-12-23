@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #endif
 
@@ -509,6 +510,132 @@ Result<FileLock> FileLock::acquire(const stdfs::path& lock_path) {
     FileLock lock;
     DIST_TRY(make_lock(lock_path, true, lock.file_));
     return lock;
+}
+
+// ---------------------------------------------------------------------------
+// Preflight filesystem probes (disk space, writability, volume identity)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+stdfs::path nearest_existing_dir(const stdfs::path& path) {
+    std::error_code ec;
+    stdfs::path cur = path;
+    while (!cur.empty()) {
+        if (stdfs::exists(cur, ec)) {
+            if (stdfs::is_directory(cur, ec)) return cur;
+            const stdfs::path parent = cur.parent_path();
+            if (parent == cur) return cur;
+            cur = parent;
+            continue;
+        }
+        const stdfs::path parent = cur.parent_path();
+        if (parent == cur) break;
+        cur = parent;
+    }
+    return cur;
+}
+
+bool is_volume_read_only(const stdfs::path& dir) noexcept {
+#if defined(_WIN32)
+    wchar_t vol_root[MAX_PATH]{};
+    if (!::GetVolumePathNameW(dir.c_str(), vol_root, MAX_PATH)) return false;
+    DWORD flags = 0;
+    if (!::GetVolumeInformationW(vol_root, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)) return false;
+    return (flags & FILE_READ_ONLY_VOLUME) != 0;
+#else
+    struct statvfs sv{};
+    if (::statvfs(dir.c_str(), &sv) != 0) return false;
+    return (sv.f_flag & ST_RDONLY) != 0;
+#endif
+}
+
+}  // namespace
+
+Result<DiskSpaceInfo> disk_space(const stdfs::path& path) {
+    if (path.empty()) return fail(Errc::invalid_argument, "disk_space path is empty");
+    const stdfs::path existing = nearest_existing_dir(path);
+    if (existing.empty()) return fail(Errc::not_found, "no existing ancestor directory for " + to_utf8(path));
+    std::error_code ec;
+    const stdfs::space_info sp = stdfs::space(existing, ec);
+    if (ec) return fail_system(ec, "query disk space for " + to_utf8(existing));
+    constexpr auto unknown = static_cast<std::uintmax_t>(-1);
+    if (sp.available == unknown) {
+        return fail(Errc::io, "filesystem did not report available space for " + to_utf8(existing));
+    }
+    DiskSpaceInfo out;
+    out.capacity_bytes = sp.capacity == unknown ? 0 : static_cast<std::uint64_t>(sp.capacity);
+    out.free_bytes = sp.free == unknown ? 0 : static_cast<std::uint64_t>(sp.free);
+    out.available_bytes = static_cast<std::uint64_t>(sp.available);
+    return out;
+}
+
+WriteProbeResult probe_directory_writable(const stdfs::path& dir) {
+    WriteProbeResult res;
+    if (dir.empty()) {
+        res.error_code = Errc::invalid_argument;
+        res.detail = "directory path is empty";
+        return res;
+    }
+    const stdfs::path existing = nearest_existing_dir(dir);
+    if (existing.empty()) {
+        res.error_code = Errc::not_found;
+        res.detail = "no existing ancestor directory for " + to_utf8(dir);
+        return res;
+    }
+    if (is_volume_read_only(existing)) {
+        res.read_only_filesystem = true;
+        res.error_code = Errc::permission_denied;
+        res.detail = "filesystem is mounted read-only: " + to_utf8(existing);
+        return res;
+    }
+    std::array<std::uint8_t, 6> nonce{};
+    crypto::random_bytes(nonce);
+    const stdfs::path probe = existing / from_utf8(std::format(".distributor.{}.preflight.tmp", crypto::hex(nonce)));
+    auto opened = File::open(probe, File::Mode::write_new);
+    if (!opened) {
+        res.error_code = opened.error().code;
+        res.detail = opened.error().describe();
+#if defined(_WIN32)
+        if (opened.error().native == ERROR_WRITE_PROTECT) {
+            res.read_only_filesystem = true;
+            res.error_code = Errc::permission_denied;
+        } else if (opened.error().native == ERROR_ACCESS_DENIED) {
+            res.error_code = Errc::permission_denied;
+        }
+#else
+        if (opened.error().native == EROFS) {
+            res.read_only_filesystem = true;
+            res.error_code = Errc::permission_denied;
+        }
+#endif
+        return res;
+    }
+    (void)opened->close();
+    std::error_code ec;
+    stdfs::remove(probe, ec);
+    res.writable = true;
+    return res;
+}
+
+bool same_filesystem(const stdfs::path& a, const stdfs::path& b) noexcept {
+    if (a.empty() || b.empty()) return false;
+    const stdfs::path ea = nearest_existing_dir(a);
+    const stdfs::path eb = nearest_existing_dir(b);
+    if (ea.empty() || eb.empty()) return false;
+#if defined(_WIN32)
+    wchar_t va[MAX_PATH]{};
+    wchar_t vb[MAX_PATH]{};
+    if (!::GetVolumePathNameW(ea.c_str(), va, MAX_PATH) || !::GetVolumePathNameW(eb.c_str(), vb, MAX_PATH)) {
+        return false;
+    }
+    return ::_wcsicmp(va, vb) == 0;
+#else
+    struct stat sa{};
+    struct stat sb{};
+    if (::stat(ea.c_str(), &sa) != 0 || ::stat(eb.c_str(), &sb) != 0) return false;
+    return sa.st_dev == sb.st_dev;
+#endif
 }
 
 }  // namespace distributor::fs

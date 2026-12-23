@@ -10,6 +10,11 @@ int main(int argc, char** argv) {
     distributor::sdk::Options options;
     if (argc > 1) options.install_root = argv[1];
     options.log = [](int, const std::string& m) { std::fprintf(stderr, "[distributor] %s\n", m.c_str()); };
+    options.on_event = [](const distributor::sdk::UpdateEvent& ev) {
+        std::fprintf(stderr, "[event] %s error=%s(%d) native=%lld v=%s\n",
+                     ev.type_name.c_str(), ev.error_name.c_str(), (int)ev.error_code,
+                     (long long)ev.native_error, ev.version.c_str());
+    };
 
     auto [updater, error] = distributor::sdk::Updater::open(options);
     if (error) {
@@ -30,6 +35,18 @@ int main(int argc, char** argv) {
         return 0;
     }
     std::printf("update %s available\n", update.version.c_str());
+    auto [pf, pf_error] = updater->preflight();
+    if (pf_error) {
+        std::fprintf(stderr, "preflight error: %s\n", pf_error.message.c_str());
+        return 1;
+    }
+    if (!pf.ok) {
+        std::fprintf(stderr, "preflight blocked (%llu/%llu bytes free): %s\n",
+                     (unsigned long long)pf.available_bytes,
+                     (unsigned long long)pf.required_bytes,
+                     pf.message.c_str());
+        return 1;
+    }
     if (auto e = updater->download_ex([](const distributor::sdk::DownloadProgress& p) {
             std::printf("stage=%d delta=%d %llu/%llu (%.2f MB/s)\n",
                         static_cast<int>(p.stage),

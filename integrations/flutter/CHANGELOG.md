@@ -1,3 +1,17 @@
+## 1.0.8
+
+- **Pre-download Preflight Check (`controller.runPreflight()` / `client.preflight()`):**
+  - Exposes `PreflightResult` and `PreflightIssue` (`insufficientDiskSpace`, `stagingNotWritable`, `installNotWritable`, `readOnlyFilesystem`, `updateInProgress`, `incompatibleArch`, `alreadyInstalled`, `unsupportedInstall`) with `requiredBytes`, `availableBytes`, `shortfallBytes`, and `requiresElevation`, plus automatic fail-fast inside `downloadUpdate()`.
+- **Structured Update Events (`controller.events` / `DistributorEvent`):**
+  - Streams 22 typed Core lifecycle & diagnostic events (`download_retry` with attempt & HTTP status, `download_paused`, `download_resumed`, `delta_fallback`, `preflight_failed`, `verify_failed`, `stage_completed`, `rollback_triggered`, etc.) with `toAnalyticsMap()` for Firebase Analytics / Sentry.
+- **Custom URL Schemes (`app.url_schemes` / `--url-scheme` / `controller.urlSchemes`):**
+  - Packaging CLI registers deep-link URL schemes natively on Windows (`HKCU\Software\Classes\<scheme>`), macOS (`CFBundleURLTypes`), and Linux (`x-scheme-handler`), and runtime SDK exposes registered schemes via `controller.urlSchemes`.
+- **Custom Install Directory (`install.allow_custom_dir` / `default_dir` / `--install-dir`):**
+  - Desktop `-setup` installers let users choose custom install directories via native OS folder pickers with path-safety, disk-space, and user-data-isolation validation, and auto-discover custom installs on upgrade/uninstall.
+- **Cooperative Download Pause & Resume (`pauseDownload()` / `resumeDownload()`):**
+  - Adds `UpdatePhase.paused`, `DownloadStage.paused`, `isPaused`, `canPause`, `canResume`, `pauseDownload()`, and `resumeDownload()` backed by Core socket release, `.partial` flushing, frozen active `elapsed`, HTTP Range resume (`206` + `200 OK` fallback), and instant cancel-while-paused.
+- **Updated native C ABI engine (`libdistributor` v1.0.8, 57 ABI v1 symbols, 100% ABI v1 backwards-compatible)** and prebuilt CLI archives across all 6 desktop targets pinned by SHA-256.
+
 ## 1.0.7
 
 - **Single-source-of-truth Core progress & update lifecycle (`DownloadProgress` & `DownloadStage`):**

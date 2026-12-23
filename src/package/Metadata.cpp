@@ -101,6 +101,96 @@ bool is_hex_sha256(std::string_view s) noexcept {
     return s.size() == 64 && std::ranges::all_of(s, [](char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
 }
 
+bool is_reserved_url_scheme(std::string_view s) noexcept {
+    // Deny well-known web, browser, OS, and script execution schemes so an app
+    // cannot accidentally or maliciously hijack system protocol handlers.
+    static constexpr std::string_view reserved[] = {
+        "about",      "android-app", "blob",       "chrome",     "cmd",         "content",
+        "data",       "edge",        "file",       "firefox",    "ftp",         "ftps",
+        "http",       "https",       "intent",     "itms",       "itms-apps",   "javascript",
+        "ldap",       "ldaps",       "mailto",     "market",     "ms-settings", "ms-windows-store",
+        "news",       "nntp",        "rlogin",     "safari",     "search-ms",   "sftp",
+        "shell",      "smb",         "sms",        "ssh",        "tel",         "telnet",
+        "urn",        "vbscript",    "view-source","ws",         "wss",
+    };
+    return std::ranges::find(reserved, s) != std::end(reserved);
+}
+
+bool is_valid_url_scheme(std::string_view scheme) noexcept {
+    // Minimum length 2 avoids single-letter Windows drive-letter collisions (c:, d:, ...).
+    if (scheme.size() < 2 || scheme.size() > 64) return false;
+    if (scheme.front() < 'a' || scheme.front() > 'z') return false;
+    for (const char c : scheme) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return !is_reserved_url_scheme(scheme);
+}
+
+Result<std::vector<std::string>> normalize_url_schemes(const std::vector<std::string>& raw) {
+    constexpr std::size_t max_schemes = 32;
+    std::vector<std::string> out;
+    out.reserve(raw.size());
+    std::set<std::string> seen;
+    for (const auto& item : raw) {
+        std::string lower;
+        lower.reserve(item.size());
+        for (const char c : item) {
+            lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+        }
+        if (lower.empty()) {
+            return fail(Errc::invalid_argument, "URL scheme must not be empty");
+        }
+        if (lower.find("://") != std::string::npos || lower.find(':') != std::string::npos ||
+            lower.find('/') != std::string::npos) {
+            return fail(Errc::invalid_argument,
+                        std::format("invalid URL scheme '{}' (specify scheme name only without '://', e.g. 'myapp')",
+                                    item));
+        }
+        if (lower.size() < 2 || lower.size() > 64 || lower.front() < 'a' || lower.front() > 'z' ||
+            !std::ranges::all_of(lower, [](char c) {
+                return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.';
+            })) {
+            return fail(Errc::invalid_argument,
+                        std::format("invalid URL scheme '{}' (must match RFC 3986 [a-z][a-z0-9+.-]{{1,63}})", item));
+        }
+        if (is_reserved_url_scheme(lower)) {
+            return fail(Errc::invalid_argument,
+                        std::format("refusing to register reserved/system URL scheme '{}'", lower));
+        }
+        if (seen.insert(lower).second) {
+            if (out.size() >= max_schemes) {
+                return fail(Errc::limit_exceeded, std::format("too many URL schemes (maximum {})", max_schemes));
+            }
+            out.push_back(std::move(lower));
+        }
+    }
+    return out;
+}
+
+std::string join_url_schemes(const std::vector<std::string>& schemes, char sep) {
+    std::string out;
+    for (std::size_t i = 0; i < schemes.size(); ++i) {
+        if (i > 0) out.push_back(sep);
+        out += schemes[i];
+    }
+    return out;
+}
+
+std::vector<std::string> split_url_schemes(std::string_view joined, char sep) {
+    std::vector<std::string> out;
+    std::size_t pos = 0;
+    while (pos <= joined.size()) {
+        const auto next = joined.find(sep, pos);
+        const std::string_view part =
+            (next == std::string_view::npos) ? joined.substr(pos) : joined.substr(pos, next - pos);
+        if (!part.empty()) out.emplace_back(part);
+        if (next == std::string_view::npos) break;
+        pos = next + 1;
+    }
+    return out;
+}
+
 Result<> check_not_expired(std::int64_t expires, std::int64_t now, std::string_view what) {
     if (expires <= now) {
         return fail(Errc::expired, std::format("{} expired at {}", what, platform::format_rfc3339(expires)));

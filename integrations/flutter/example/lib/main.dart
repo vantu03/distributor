@@ -83,6 +83,9 @@ class _BlankCupertinoUpdaterAppState extends State<BlankCupertinoUpdaterApp> {
     final controller = _controller;
     if (controller != null) {
       controller.evaluateUpdate(release);
+      // Run Core preflight (disk space & write permissions) so the UI can warn
+      // the user before clicking Update Now.
+      controller.runPreflight();
       setState(() {
         _sheetOpen = true;
         _statusNote = null;
@@ -139,6 +142,7 @@ class _BlankCupertinoUpdaterAppState extends State<BlankCupertinoUpdaterApp> {
                 releaseNotes: notes,
                 phase: phase,
                 progress: progress,
+                preflight: controller?.lastPreflight,
                 inAppInstallSupported: inAppSupported,
                 usingDelta: controller?.usingDelta ?? true,
                 estimatedBytes: update?.downloadSize ?? 4404019,
@@ -402,6 +406,7 @@ class CupertinoUpdateSheet extends StatelessWidget {
     required this.releaseNotes,
     required this.phase,
     required this.progress,
+    this.preflight,
     required this.inAppInstallSupported,
     required this.usingDelta,
     required this.estimatedBytes,
@@ -420,6 +425,7 @@ class CupertinoUpdateSheet extends StatelessWidget {
   final String releaseNotes;
   final UpdatePhase phase;
   final DownloadProgress? progress;
+  final PreflightResult? preflight;
   final bool inAppInstallSupported;
   final bool usingDelta;
   final int estimatedBytes;
@@ -637,6 +643,35 @@ class CupertinoUpdateSheet extends StatelessWidget {
                 ),
               ),
             ],
+            if (inAppInstallSupported && preflight != null && !preflight!.ok) ...[
+              const SizedBox(height: 10),
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 9,
+                ),
+                decoration: BoxDecoration(
+                  color: accentAmber.withValues(alpha: darkMode ? 0.18 : 0.1),
+                  borderRadius: BorderRadius.circular(9),
+                  border: Border.all(
+                    color: accentAmber.withValues(alpha: 0.35),
+                  ),
+                ),
+                child: Text(
+                  preflight!.hasInsufficientDiskSpace
+                      ? 'Need ${formatBytes(preflight!.requiredBytes)} free '
+                          '(${formatBytes(preflight!.availableBytes)} available, '
+                          'short by ${formatBytes(preflight!.shortfallBytes)})'
+                      : preflight!.message,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w500,
+                    color: accentAmber,
+                  ),
+                ),
+              ),
+            ],
           ] else ...[
             // Stage row + optional HTTP Range Resume pill
             Row(
@@ -841,6 +876,7 @@ String formatEta(double seconds) {
 String formatStageLabel(DownloadStage stage) {
   return switch (stage) {
     DownloadStage.downloading => 'Downloading update…',
+    DownloadStage.paused => 'Download paused',
     DownloadStage.verifying => 'Verifying SHA-256 & Ed25519 signature…',
     DownloadStage.applyingDelta => 'Applying binary delta patch…',
     DownloadStage.fallingBackToFull =>
@@ -1062,7 +1098,7 @@ class _LifecycleStepStrip extends StatelessWidget {
   final Color accentAmber;
 
   int get _activeIndex => switch (stage) {
-        DownloadStage.downloading => 0,
+        DownloadStage.downloading || DownloadStage.paused => 0,
         DownloadStage.fallingBackToFull => 0,
         DownloadStage.verifying => 1,
         DownloadStage.applyingDelta || DownloadStage.extracting => 2,

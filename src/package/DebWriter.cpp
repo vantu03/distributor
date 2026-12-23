@@ -102,7 +102,8 @@ std::string debian_arch(std::string_view arch) {
     return {};
 }
 
-std::string desktop_file(const LinuxPackageOptions& o, bool has_hicolor_icon) {
+std::string desktop_file(const LinuxPackageOptions& o, const std::vector<std::string>& schemes,
+                         bool has_hicolor_icon) {
     const std::string bin = "/opt/" + o.app_id + "/" + o.entry;
     std::string s = "[Desktop Entry]\nType=Application\n";
     s += "Name=" + (o.app_name.empty() ? o.app_id : o.app_name) + "\n";
@@ -113,28 +114,36 @@ std::string desktop_file(const LinuxPackageOptions& o, bool has_hicolor_icon) {
     } else if (!o.icon.empty()) {
         s += "Icon=/opt/" + o.app_id + "/" + o.icon + "\n";
     }
-    s += "Terminal=false\nCategories=Utility;\nStartupWMClass=" + o.app_id + "\n";
+    s += "Terminal=false\nCategories=Utility;\n";
+    if (!schemes.empty()) {
+        s += "MimeType=";
+        for (const auto& sc : schemes) s += "x-scheme-handler/" + sc + ";";
+        s += "\n";
+    }
+    s += "StartupWMClass=" + o.app_id + "\n";
     return s;
 }
 
-std::string package_manager_state(const LinuxPackageOptions& o, std::string_view kind) {
-    const nlohmann::json j = {{"format", 1},
-                              {"app_id", o.app_id},
-                              {"app_name", o.app_name.empty() ? o.app_id : o.app_name},
-                              {"channel", "stable"},
-                              {"os", "linux"},
-                              {"arch", o.arch},
-                              {"launcher", fs::to_utf8(fs::from_utf8(o.entry).stem())},
-                              {"entry", o.entry},
-                              {"source_url", ""},
-                              {"install_kind", kind},
-                              {"current", o.version.to_string()},
-                              {"last_known_good", o.version.to_string()},
-                              {"pending", nullptr},
-                              {"trial", nullptr},
-                              {"blocked", nlohmann::json::array()},
-                              {"installed_at", o.mtime},
-                              {"updated_at", o.mtime}};
+std::string package_manager_state(const LinuxPackageOptions& o, const std::vector<std::string>& schemes,
+                                  std::string_view kind) {
+    nlohmann::json j = {{"format", 1},
+                        {"app_id", o.app_id},
+                        {"app_name", o.app_name.empty() ? o.app_id : o.app_name},
+                        {"channel", "stable"},
+                        {"os", "linux"},
+                        {"arch", o.arch},
+                        {"launcher", fs::to_utf8(fs::from_utf8(o.entry).stem())},
+                        {"entry", o.entry},
+                        {"source_url", ""},
+                        {"install_kind", kind},
+                        {"current", o.version.to_string()},
+                        {"last_known_good", o.version.to_string()},
+                        {"pending", nullptr},
+                        {"trial", nullptr},
+                        {"blocked", nlohmann::json::array()},
+                        {"installed_at", o.mtime},
+                        {"updated_at", o.mtime}};
+    if (!schemes.empty()) j["url_schemes"] = schemes;
     return j.dump(2) + "\n";
 }
 
@@ -244,6 +253,7 @@ Result<std::vector<TreeItem>> collect_input(const stdfs::path& root) {
 
 Result<LinuxPackageResult> create_deb(const LinuxPackageOptions& o, const CancelToken& cancel) {
     if (!is_valid_app_id(o.app_id)) return fail(Errc::invalid_argument, "invalid app_id");
+    DIST_ASSIGN(const auto schemes, normalize_url_schemes(o.url_schemes));
     const std::string arch = debian_arch(o.arch);
     if (arch.empty()) return fail(Errc::invalid_argument, "unsupported DEB architecture: " + o.arch);
     DIST_ASSIGN(const auto items, collect_input(o.input_dir));
@@ -266,8 +276,8 @@ Result<LinuxPackageResult> create_deb(const LinuxPackageOptions& o, const Cancel
             }
         }
     }
-    const std::string state_json = package_manager_state(o, "deb");
-    const std::string desktop = desktop_file(o, !hicolor_rel.empty());
+    const std::string state_json = package_manager_state(o, schemes, "deb");
+    const std::string desktop = desktop_file(o, schemes, !hicolor_rel.empty());
     total_bytes += state_json.size() + desktop.size() + hicolor_bytes.size();
 
     // 1. Build control.tar.gz in memory (tiny).
@@ -286,6 +296,21 @@ Result<LinuxPackageResult> create_deb(const LinuxPackageOptions& o, const Cancel
         DIST_TRY(tw.begin_entry({"./control", tar::EntryType::file, 0644, control.size(), {}}));
         DIST_TRY(tw.write_data(std::as_bytes(std::span(control))));
         DIST_TRY(tw.end_entry());
+        if (!schemes.empty()) {
+            static constexpr std::string_view desktop_db_hook =
+                "#!/bin/sh\n"
+                "set -e\n"
+                "if command -v update-desktop-database >/dev/null 2>&1; then\n"
+                "    update-desktop-database -q /usr/share/applications || true\n"
+                "fi\n"
+                "exit 0\n";
+            DIST_TRY(tw.begin_entry({"./postinst", tar::EntryType::file, 0755, desktop_db_hook.size(), {}}));
+            DIST_TRY(tw.write_data(std::as_bytes(std::span(desktop_db_hook))));
+            DIST_TRY(tw.end_entry());
+            DIST_TRY(tw.begin_entry({"./postrm", tar::EntryType::file, 0755, desktop_db_hook.size(), {}}));
+            DIST_TRY(tw.write_data(std::as_bytes(std::span(desktop_db_hook))));
+            DIST_TRY(tw.end_entry());
+        }
         DIST_TRY(tw.finish());
     }
 

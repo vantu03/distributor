@@ -197,6 +197,7 @@ std::string rpm_safe_version(const Version& v) {
 
 Result<LinuxPackageResult> create_rpm(const LinuxPackageOptions& o, const CancelToken& cancel) {
     if (!is_valid_app_id(o.app_id)) return fail(Errc::invalid_argument, "invalid app_id");
+    DIST_ASSIGN(const auto schemes, normalize_url_schemes(o.url_schemes));
     std::uint16_t archnum = 0;
     const std::string arch = rpm_arch(o.arch, archnum);
     if (arch.empty()) return fail(Errc::invalid_argument, "unsupported RPM architecture: " + o.arch);
@@ -206,23 +207,24 @@ Result<LinuxPackageResult> create_rpm(const LinuxPackageOptions& o, const Cancel
     files.push_back({base, 0040755, 0, {}, {}, {}, {}});
     files.push_back({base + "/state", 0040755, 0, {}, {}, {}, {}});
 
-    const nlohmann::json state_j = {{"format", 1},
-                                    {"app_id", o.app_id},
-                                    {"app_name", o.app_name.empty() ? o.app_id : o.app_name},
-                                    {"channel", "stable"},
-                                    {"os", "linux"},
-                                    {"arch", o.arch},
-                                    {"launcher", fs::to_utf8(fs::from_utf8(o.entry).stem())},
-                                    {"entry", o.entry},
-                                    {"source_url", ""},
-                                    {"install_kind", "rpm"},
-                                    {"current", o.version.to_string()},
-                                    {"last_known_good", o.version.to_string()},
-                                    {"pending", nullptr},
-                                    {"trial", nullptr},
-                                    {"blocked", nlohmann::json::array()},
-                                    {"installed_at", o.mtime},
-                                    {"updated_at", o.mtime}};
+    nlohmann::json state_j = {{"format", 1},
+                              {"app_id", o.app_id},
+                              {"app_name", o.app_name.empty() ? o.app_id : o.app_name},
+                              {"channel", "stable"},
+                              {"os", "linux"},
+                              {"arch", o.arch},
+                              {"launcher", fs::to_utf8(fs::from_utf8(o.entry).stem())},
+                              {"entry", o.entry},
+                              {"source_url", ""},
+                              {"install_kind", "rpm"},
+                              {"current", o.version.to_string()},
+                              {"last_known_good", o.version.to_string()},
+                              {"pending", nullptr},
+                              {"trial", nullptr},
+                              {"blocked", nlohmann::json::array()},
+                              {"installed_at", o.mtime},
+                              {"updated_at", o.mtime}};
+    if (!schemes.empty()) state_j["url_schemes"] = schemes;
     const std::string state_text = state_j.dump(2) + "\n";
     files.push_back({base + "/state/install.json", 0100644, state_text.size(), crypto::hex(crypto::sha256(state_text)),
                      {}, state_text, {}});
@@ -295,7 +297,13 @@ Result<LinuxPackageResult> create_rpm(const LinuxPackageOptions& o, const Cancel
                           "\nExec=\"" + bin_target + "\" %U\nTryExec=" + bin_target + "\n";
     if (!hicolor_abs.empty()) desktop += "Icon=" + o.app_id + "\n";
     else if (!o.icon.empty()) desktop += "Icon=" + base + "/" + o.icon + "\n";
-    desktop += "Terminal=false\nCategories=Utility;\nStartupWMClass=" + o.app_id + "\n";
+    desktop += "Terminal=false\nCategories=Utility;\n";
+    if (!schemes.empty()) {
+        desktop += "MimeType=";
+        for (const auto& sc : schemes) desktop += "x-scheme-handler/" + sc + ";";
+        desktop += "\n";
+    }
+    desktop += "StartupWMClass=" + o.app_id + "\n";
     files.push_back({"/usr/share/applications/" + o.app_id + ".desktop", 0100644, desktop.size(),
                      crypto::hex(crypto::sha256(desktop)), {}, desktop, {}});
     if (!hicolor_abs.empty()) {
@@ -404,6 +412,16 @@ Result<LinuxPackageResult> create_rpm(const LinuxPackageOptions& o, const Cancel
     main_hdr.add_string(1016, "Applications/System", rpm_i18n_string);
     main_hdr.add_string(1021, "linux");
     main_hdr.add_string(1022, arch);
+    if (!schemes.empty()) {
+        static constexpr std::string_view desktop_db_script =
+            "if command -v update-desktop-database >/dev/null 2>&1; then\n"
+            "  update-desktop-database -q /usr/share/applications || true\n"
+            "fi\n";
+        main_hdr.add_string(1024, desktop_db_script);  // RPMTAG_POSTIN
+        main_hdr.add_string(1026, desktop_db_script);  // RPMTAG_POSTUN
+        main_hdr.add_string(1086, "/bin/sh");          // RPMTAG_POSTINPROG
+        main_hdr.add_string(1088, "/bin/sh");          // RPMTAG_POSTUNPROG
+    }
     main_hdr.add_int32_array(1028, file_sizes);
     main_hdr.add_int16_array(1030, file_modes);
     main_hdr.add_int16_array(1033, file_rdevs);

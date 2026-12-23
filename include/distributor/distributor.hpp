@@ -47,6 +47,7 @@ struct InstallInfo {
     bool auto_update = false;
     std::string cli_name;
     std::string cli_bin_dir;
+    std::vector<std::string> url_schemes;
 };
 
 struct UpdateInfo {
@@ -74,6 +75,7 @@ enum class ProgressStage : std::int32_t {
     falling_back_to_full = DISTRIBUTOR_PROGRESS_STAGE_FALLING_BACK_TO_FULL,
     extracting = DISTRIBUTOR_PROGRESS_STAGE_EXTRACTING,
     completed = DISTRIBUTOR_PROGRESS_STAGE_COMPLETED,
+    paused = DISTRIBUTOR_PROGRESS_STAGE_PAUSED,
 };
 
 struct DownloadProgress {
@@ -87,12 +89,92 @@ struct DownloadProgress {
     std::optional<double> remaining_seconds;
 };
 
+namespace preflight_issue {
+inline constexpr std::uint32_t none = DISTRIBUTOR_PREFLIGHT_OK;
+inline constexpr std::uint32_t unsupported_install = DISTRIBUTOR_PREFLIGHT_UNSUPPORTED_INSTALL;
+inline constexpr std::uint32_t insufficient_disk_space = DISTRIBUTOR_PREFLIGHT_INSUFFICIENT_DISK_SPACE;
+inline constexpr std::uint32_t staging_not_writable = DISTRIBUTOR_PREFLIGHT_STAGING_NOT_WRITABLE;
+inline constexpr std::uint32_t install_not_writable = DISTRIBUTOR_PREFLIGHT_INSTALL_NOT_WRITABLE;
+inline constexpr std::uint32_t read_only_filesystem = DISTRIBUTOR_PREFLIGHT_READ_ONLY_FILESYSTEM;
+inline constexpr std::uint32_t update_in_progress = DISTRIBUTOR_PREFLIGHT_UPDATE_IN_PROGRESS;
+inline constexpr std::uint32_t incompatible_arch = DISTRIBUTOR_PREFLIGHT_INCOMPATIBLE_ARCH;
+inline constexpr std::uint32_t already_installed = DISTRIBUTOR_PREFLIGHT_ALREADY_INSTALLED;
+}  // namespace preflight_issue
+
+struct PreflightOptions {
+    std::uint64_t required_bytes = 0;
+    std::uint64_t extra_margin_bytes = 0;
+};
+
+struct PreflightResult {
+    bool ok = false;
+    bool disk_space_ok = false;
+    bool writable = false;
+    bool staging_writable = false;
+    bool install_writable = false;
+    bool requires_elevation = false;
+    bool read_only_filesystem = false;
+    bool update_in_progress = false;
+    std::uint32_t issues = preflight_issue::none;
+    std::uint64_t required_bytes = 0;
+    std::uint64_t available_bytes = 0;
+    std::uint64_t shortfall_bytes = 0;
+    std::uint64_t staging_available_bytes = 0;
+    std::uint64_t install_available_bytes = 0;
+    std::string staging_path;
+    std::string install_path;
+    std::string message;
+};
+
+enum class EventType : std::int32_t {
+    check_started = DISTRIBUTOR_EVENT_CHECK_STARTED,
+    check_completed = DISTRIBUTOR_EVENT_CHECK_COMPLETED,
+    check_failed = DISTRIBUTOR_EVENT_CHECK_FAILED,
+    preflight_completed = DISTRIBUTOR_EVENT_PREFLIGHT_COMPLETED,
+    preflight_failed = DISTRIBUTOR_EVENT_PREFLIGHT_FAILED,
+    download_started = DISTRIBUTOR_EVENT_DOWNLOAD_STARTED,
+    download_retry = DISTRIBUTOR_EVENT_DOWNLOAD_RETRY,
+    download_completed = DISTRIBUTOR_EVENT_DOWNLOAD_COMPLETED,
+    download_failed = DISTRIBUTOR_EVENT_DOWNLOAD_FAILED,
+    download_cancelled = DISTRIBUTOR_EVENT_DOWNLOAD_CANCELLED,
+    verify_started = DISTRIBUTOR_EVENT_VERIFY_STARTED,
+    verify_failed = DISTRIBUTOR_EVENT_VERIFY_FAILED,
+    delta_fallback = DISTRIBUTOR_EVENT_DELTA_FALLBACK,
+    stage_started = DISTRIBUTOR_EVENT_STAGE_STARTED,
+    stage_completed = DISTRIBUTOR_EVENT_STAGE_COMPLETED,
+    apply_started = DISTRIBUTOR_EVENT_APPLY_STARTED,
+    apply_failed = DISTRIBUTOR_EVENT_APPLY_FAILED,
+    healthy_marked = DISTRIBUTOR_EVENT_HEALTHY_MARKED,
+    rollback_triggered = DISTRIBUTOR_EVENT_ROLLBACK_TRIGGERED,
+    root_rotated = DISTRIBUTOR_EVENT_ROOT_ROTATED,
+    download_paused = DISTRIBUTOR_EVENT_DOWNLOAD_PAUSED,
+    download_resumed = DISTRIBUTOR_EVENT_DOWNLOAD_RESUMED,
+};
+
+struct UpdateEvent {
+    EventType type = EventType::check_started;
+    std::string type_name;
+    distributor_status error_code = DISTRIBUTOR_OK;
+    std::string error_name;
+    bool using_delta = false;
+    std::int32_t attempt = 0;
+    std::int64_t timestamp_unix_ms = 0;
+    std::int64_t native_error = 0;
+    std::uint64_t duration_ms = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t total_bytes = 0;
+    std::string version;
+    std::string from_version;
+    std::string message;
+};
+
 struct Options {
     std::optional<std::string> install_root;
     std::optional<std::string> source_url;
     std::optional<std::string> channel;
     bool allow_insecure_http = false;
     std::function<void(int level, const std::string& message)> log;
+    std::function<void(const UpdateEvent& event)> on_event;
     int log_level = DISTRIBUTOR_LOG_INFO;
     std::optional<std::string> app_id;
     std::optional<std::string> current_version;
@@ -148,6 +230,7 @@ public:
     static std::pair<std::unique_ptr<Updater>, Error> open(Options options = {}) {
         auto self = std::unique_ptr<Updater>(new Updater());
         self->log_ = std::move(options.log);
+        self->on_event_ = std::move(options.on_event);
         distributor_context_options o;
         distributor_context_options_init(&o);
         if (options.install_root) o.install_root = options.install_root->c_str();
@@ -178,10 +261,18 @@ public:
         distributor_context* ctx = nullptr;
         if (const auto st = distributor_context_create(&o, &ctx); st != DISTRIBUTOR_OK) return {nullptr, last_error(st)};
         self->ctx_ = ctx;
+        if (self->on_event_) {
+            (void)distributor_set_event_callback(ctx, &Updater::on_event_raw, self.get());
+        }
         return {std::move(self), Error{}};
     }
 
-    ~Updater() { distributor_context_destroy(ctx_); }
+    ~Updater() {
+        if (ctx_ != nullptr) {
+            (void)distributor_set_event_callback(ctx_, nullptr, nullptr);
+            distributor_context_destroy(ctx_);
+        }
+    }
     Updater(const Updater&) = delete;
     Updater& operator=(const Updater&) = delete;
 
@@ -194,8 +285,19 @@ public:
                       detail::take(raw.install_root), detail::take(raw.source_url), detail::take(raw.last_known_good),
                       detail::take(raw.last_error), std::nullopt, raw.in_trial != 0, raw.self_update_supported != 0,
                       detail::take(raw.install_kind), raw.auto_update != 0, detail::take(raw.cli_name),
-                      detail::take(raw.cli_bin_dir)};
+                      detail::take(raw.cli_bin_dir), {}};
         if (raw.pending_version != nullptr) i.pending_version = raw.pending_version;
+        if (raw.url_schemes != nullptr && raw.url_schemes[0] != '\0') {
+            std::string_view sv(raw.url_schemes);
+            std::size_t pos = 0;
+            while (pos <= sv.size()) {
+                const auto next = sv.find(',', pos);
+                const std::string_view part = (next == std::string_view::npos) ? sv.substr(pos) : sv.substr(pos, next - pos);
+                if (!part.empty()) i.url_schemes.emplace_back(part);
+                if (next == std::string_view::npos) break;
+                pos = next + 1;
+            }
+        }
         distributor_install_info_free(&raw);
         return {std::move(i), Error{}};
     }
@@ -277,6 +379,40 @@ public:
         return {std::move(u), Error{}};
     }
 
+    // Verifies free disk space, write permissions, read-only mounts, elevation
+    // capability, and update lock state prior to downloading.
+    std::pair<PreflightResult, Error> preflight(const PreflightOptions& options = {}) const {
+        distributor_preflight_options o;
+        distributor_preflight_options_init(&o);
+        o.required_bytes = options.required_bytes;
+        o.extra_margin_bytes = options.extra_margin_bytes;
+        distributor_preflight_result raw;
+        distributor_preflight_result_init(&raw);
+        if (const auto st = distributor_preflight(ctx_, &o, &raw); st != DISTRIBUTOR_OK) {
+            return {{}, last_error(st)};
+        }
+        PreflightResult r;
+        r.ok = raw.ok != 0;
+        r.disk_space_ok = raw.disk_space_ok != 0;
+        r.writable = raw.writable != 0;
+        r.staging_writable = raw.staging_writable != 0;
+        r.install_writable = raw.install_writable != 0;
+        r.requires_elevation = raw.requires_elevation != 0;
+        r.read_only_filesystem = raw.read_only_filesystem != 0;
+        r.update_in_progress = raw.update_in_progress != 0;
+        r.issues = raw.issues;
+        r.required_bytes = raw.required_bytes;
+        r.available_bytes = raw.available_bytes;
+        r.shortfall_bytes = raw.shortfall_bytes;
+        r.staging_available_bytes = raw.staging_available_bytes;
+        r.install_available_bytes = raw.install_available_bytes;
+        r.staging_path = detail::take(raw.staging_path);
+        r.install_path = detail::take(raw.install_path);
+        r.message = detail::take(raw.message);
+        distributor_preflight_result_free(&raw);
+        return {std::move(r), Error{}};
+    }
+
     // Blocking download + verification + staging of the last checked update.
     Error download(std::function<void(std::uint64_t done, std::uint64_t total)> progress = {}) {
         struct Thunk {
@@ -294,20 +430,98 @@ public:
         struct Thunk {
             static void call(void* user, const distributor_progress_info* raw) {
                 if (raw == nullptr) return;
-                DownloadProgress p;
-                p.stage = static_cast<ProgressStage>(raw->stage);
-                p.using_delta = raw->using_delta != 0;
-                p.received_bytes = raw->received_bytes;
-                p.total_bytes = raw->total_bytes;
-                p.resumed_bytes = raw->resumed_bytes;
-                p.elapsed = std::chrono::milliseconds(raw->elapsed_ms);
-                p.bytes_per_second = raw->bytes_per_second;
-                if (raw->remaining_seconds >= 0.0) p.remaining_seconds = raw->remaining_seconds;
-                (*static_cast<std::function<void(const DownloadProgress&)>*>(user))(p);
+                (*static_cast<std::function<void(const DownloadProgress&)>*>(user))(convert_progress(raw));
             }
         };
         const auto st = distributor_download_ex(ctx_, progress ? &Thunk::call : nullptr, progress ? &progress : nullptr);
         return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
+    }
+
+    // RAII handle for an asynchronous download supporting cooperative pause/resume and cancel.
+    class DownloadOperation {
+    public:
+        DownloadOperation() = default;
+        ~DownloadOperation() {
+            if (op_ != nullptr) {
+                distributor_operation_cancel(op_);
+                distributor_operation_destroy(op_);
+            }
+        }
+        DownloadOperation(const DownloadOperation&) = delete;
+        DownloadOperation& operator=(const DownloadOperation&) = delete;
+        DownloadOperation(DownloadOperation&& other) noexcept
+            : op_(std::exchange(other.op_, nullptr)), state_(std::move(other.state_)) {}
+        DownloadOperation& operator=(DownloadOperation&& other) noexcept {
+            if (this != &other) {
+                if (op_ != nullptr) {
+                    distributor_operation_cancel(op_);
+                    distributor_operation_destroy(op_);
+                }
+                op_ = std::exchange(other.op_, nullptr);
+                state_ = std::move(other.state_);
+            }
+            return *this;
+        }
+
+        Error pause() {
+            const auto st = distributor_operation_pause(op_);
+            return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
+        }
+        Error resume() {
+            const auto st = distributor_operation_resume(op_);
+            return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
+        }
+        [[nodiscard]] bool is_paused() const noexcept { return distributor_operation_is_paused(op_) != 0; }
+        void cancel() noexcept { distributor_operation_cancel(op_); }
+
+        Error wait() {
+            const auto st = distributor_operation_wait(op_);
+            if (st == DISTRIBUTOR_OK) return Error{};
+            const std::size_t n = distributor_operation_error(op_, nullptr, 0);
+            std::string msg(n + 1, '\0');
+            distributor_operation_error(op_, msg.data(), msg.size());
+            msg.resize(n);
+            return Error{st, std::move(msg)};
+        }
+
+        [[nodiscard]] distributor_operation* native_handle() const noexcept { return op_; }
+
+    private:
+        friend class Updater;
+        struct State {
+            std::function<void(const DownloadProgress&)> on_progress;
+            std::function<void(Error)> on_complete;
+        };
+        DownloadOperation(distributor_operation* op, std::unique_ptr<State> state)
+            : op_(op), state_(std::move(state)) {}
+        distributor_operation* op_ = nullptr;
+        std::unique_ptr<State> state_;
+    };
+
+    // Starts an asynchronous download on Core's worker thread supporting pause(),
+    // resume(), is_paused(), cancel(), and wait().
+    std::pair<DownloadOperation, Error> start_download(std::function<void(const DownloadProgress&)> on_progress = {},
+                                                       std::function<void(Error)> on_complete = {}) {
+        auto state = std::make_unique<DownloadOperation::State>();
+        state->on_progress = std::move(on_progress);
+        state->on_complete = std::move(on_complete);
+        struct Thunk {
+            static void on_prog(void* user, const distributor_progress_info* raw) {
+                auto* s = static_cast<DownloadOperation::State*>(user);
+                if (s != nullptr && s->on_progress && raw != nullptr) s->on_progress(convert_progress(raw));
+            }
+            static void on_done(void* user, distributor_status st, const char* msg) {
+                auto* s = static_cast<DownloadOperation::State*>(user);
+                if (s != nullptr && s->on_complete) {
+                    s->on_complete(st == DISTRIBUTOR_OK ? Error{} : Error{st, detail::take(msg)});
+                }
+            }
+        };
+        distributor_operation* op = nullptr;
+        const auto st = distributor_download_async_ex(ctx_, state->on_progress ? &Thunk::on_prog : nullptr,
+                                                      state->on_complete ? &Thunk::on_done : nullptr, state.get(), &op);
+        if (st != DISTRIBUTOR_OK) return {DownloadOperation{}, last_error(st)};
+        return {DownloadOperation{op, std::move(state)}, Error{}};
     }
 
     // Hands over to the native updater; exit the application afterwards.
@@ -368,10 +582,62 @@ public:
         return st == DISTRIBUTOR_OK ? Error{} : last_error(st);
     }
 
+    // Drains buffered structured lifecycle events emitted by Distributor Core.
+    std::vector<UpdateEvent> drain_events() {
+        std::vector<UpdateEvent> out;
+        distributor_event raw;
+        distributor_event_init(&raw);
+        while (distributor_pop_event(ctx_, &raw) != 0) {
+            out.push_back(convert_event(&raw));
+            distributor_event_free(&raw);
+            distributor_event_init(&raw);
+        }
+        return out;
+    }
+
     [[nodiscard]] distributor_context* native_handle() const noexcept { return ctx_; }
 
 private:
     Updater() = default;
+
+    static DownloadProgress convert_progress(const distributor_progress_info* raw) {
+        DownloadProgress p;
+        p.stage = static_cast<ProgressStage>(raw->stage);
+        p.using_delta = raw->using_delta != 0;
+        p.received_bytes = raw->received_bytes;
+        p.total_bytes = raw->total_bytes;
+        p.resumed_bytes = raw->resumed_bytes;
+        p.elapsed = std::chrono::milliseconds(raw->elapsed_ms);
+        p.bytes_per_second = raw->bytes_per_second;
+        if (raw->remaining_seconds >= 0.0) p.remaining_seconds = raw->remaining_seconds;
+        return p;
+    }
+
+    static UpdateEvent convert_event(const distributor_event* raw) {
+        UpdateEvent ev;
+        ev.type = static_cast<EventType>(raw->type);
+        ev.type_name = detail::take(distributor_event_type_name(raw->type));
+        ev.error_code = static_cast<distributor_status>(raw->error_code);
+        ev.error_name = detail::take(distributor_status_name(ev.error_code));
+        ev.using_delta = raw->using_delta != 0;
+        ev.attempt = raw->attempt;
+        ev.timestamp_unix_ms = raw->timestamp_unix_ms;
+        ev.native_error = raw->native_error;
+        ev.duration_ms = raw->duration_ms;
+        ev.bytes = raw->bytes;
+        ev.total_bytes = raw->total_bytes;
+        ev.version = detail::take(raw->version);
+        ev.from_version = detail::take(raw->from_version);
+        ev.message = detail::take(raw->message);
+        return ev;
+    }
+
+    static void on_event_raw(void* user, const distributor_event* raw) {
+        auto* self = static_cast<Updater*>(user);
+        if (self != nullptr && self->on_event_ && raw != nullptr) {
+            self->on_event_(convert_event(raw));
+        }
+    }
 
     Error apply(bool restart, const std::vector<std::string>& args) {
         std::vector<const char*> argv;
@@ -392,6 +658,7 @@ private:
 
     distributor_context* ctx_ = nullptr;
     std::function<void(int, const std::string&)> log_;
+    std::function<void(const UpdateEvent&)> on_event_;
 };
 
 }  // namespace distributor::sdk

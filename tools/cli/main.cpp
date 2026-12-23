@@ -16,6 +16,7 @@
 #include "package/Metadata.hpp"
 #include "package/Package.hpp"
 #include "package/PeResources.hpp"
+#include "package/Plist.hpp"
 #include "package/UniversalMacos.hpp"
 #if defined(__APPLE__)
 #include "platform/macos/PlatformApple.hpp"
@@ -199,6 +200,16 @@ std::string resolve_artifact_name(const Context& c, const cli::Config& cfg) {
 
 std::string artifact_base(const Context& c, const cli::Config& cfg, std::string_view os, std::string_view arch) {
     return std::format("{}-{}-{}-{}", resolve_artifact_name(c, cfg), cfg.version, os, arch);
+}
+
+Result<std::vector<std::string>> parse_url_scheme_args(const std::vector<std::string>& raw_vals) {
+    std::vector<std::string> tokens;
+    for (const auto& item : raw_vals) {
+        for (const auto& part : package::split_url_schemes(item, ',')) {
+            tokens.push_back(part);
+        }
+    }
+    return package::normalize_url_schemes(tokens);
 }
 
 package::MacSignOptions make_mac_sign_options(const Context& c, const std::optional<cli::Config>& cfg,
@@ -613,6 +624,9 @@ Result<> cmd_package(Context& c) {
         cli_name = cfg.cli->name;
         cli_entry = cfg.cli->entry;
     }
+    std::vector<std::string> url_schemes = cfg.url_schemes;
+    bool allow_custom_install_dir = cfg.allow_custom_install_dir;
+    std::string default_install_dir = cfg.default_install_dir;
     std::vector<std::string> formats = {"distpkg", "setup", "tar.zst"};
     if (auto t = cfg.targets.find(os); t != cfg.targets.end()) {
         if (!t->second.formats.empty()) formats = t->second.formats;
@@ -627,6 +641,22 @@ Result<> cmd_package(Context& c) {
                 if (!t->second.cli->entry.empty()) cli_entry = t->second.cli->entry;
             }
         }
+        if (t->second.url_schemes) url_schemes = *t->second.url_schemes;
+        if (!t->second.default_install_dir.empty()) default_install_dir = t->second.default_install_dir;
+    }
+    if (c.args.flag("no-custom-dir")) allow_custom_install_dir = false;
+    if (auto did = c.args.value("default-install-dir")) {
+        if (did->find("..") != std::string::npos || did->find('\0') != std::string::npos) {
+            return fail(Errc::unsafe_path, "--default-install-dir must not contain '..' or control characters");
+        }
+        default_install_dir = *did;
+    }
+    if (c.args.flag("no-url-schemes")) {
+        url_schemes.clear();
+    } else if (auto us = c.args.values("url-scheme"); !us.empty()) {
+        DIST_ASSIGN(url_schemes, parse_url_scheme_args(us));
+    } else {
+        DIST_ASSIGN(url_schemes, package::normalize_url_schemes(url_schemes));
     }
     if (c.args.flag("no-cli")) {
         cli_name.clear();
@@ -775,6 +805,7 @@ Result<> cmd_package(Context& c) {
         c.result["output_dir"] = fs::to_utf8(out_dir);
         c.result["version"] = version.to_string();
         c.result["archs"] = archs;
+        if (!url_schemes.empty()) c.result["url_schemes"] = url_schemes;
         c.result["plan"] = planned;
         return {};
     }
@@ -987,6 +1018,7 @@ Result<> cmd_package(Context& c) {
         // works out of the box for .dmg, .pkg, .zip, .deb, .rpm, and portable .tar.zst.
         const bool do_sign = c.args.flag("sign") || c.args.flag("notarize");
         bool embedded_macos_helper = false;
+        bool patched_macos_plist = false;
         if (os == "macos") {
             const stdfs::path app_check = find_app_bundle_in(effective_input);
             if (app_check.extension() == ".app" &&
@@ -1013,6 +1045,17 @@ Result<> cmd_package(Context& c) {
                         embedded_macos_helper = true;
                         c.detail("embedded macOS in-app updater helper at Contents/Helpers/distributor-updater");
                     }
+                }
+            }
+            if (!url_schemes.empty() && app_check.extension() == ".app" &&
+                stdfs::is_regular_file(app_check / "Contents" / "Info.plist", ec)) {
+                DIST_TRY(ensure_staged_copy());
+                const stdfs::path app_bundle = find_app_bundle_in(effective_input);
+                DIST_ASSIGN(const bool changed,
+                            package::patch_app_bundle_url_schemes(app_bundle, cfg.app_id, url_schemes));
+                if (changed) {
+                    patched_macos_plist = true;
+                    c.detail("injected CFBundleURLTypes into Info.plist: " + package::join_url_schemes(url_schemes));
                 }
             }
         } else if (os == "linux" &&
@@ -1045,13 +1088,16 @@ Result<> cmd_package(Context& c) {
             } else {
                 DIST_TRY(maybe_os_sign(effective_input / fs::from_utf8(entry), false));
             }
-        } else if (!do_sign && embedded_macos_helper) {
+        } else if (!do_sign && (embedded_macos_helper || patched_macos_plist)) {
 #if defined(__APPLE__)
-            // Preserve existing ad-hoc signature integrity after adding Contents/Helpers/distributor-updater.
+            // Preserve existing ad-hoc signature integrity after modifying the staged .app bundle.
             const stdfs::path app_bundle = find_app_bundle_in(effective_input);
             if (app_bundle.extension() == ".app" && stdfs::is_directory(app_bundle / "Contents" / "_CodeSignature", ec)) {
-                const stdfs::path dst_helper = app_bundle / "Contents" / "Helpers" / std::string(core::updater_basename);
-                (void)process::run({"/usr/bin/codesign", {"--force", "--sign", "-", dst_helper.string()}, {}, {}, false});
+                if (embedded_macos_helper) {
+                    const stdfs::path dst_helper =
+                        app_bundle / "Contents" / "Helpers" / std::string(core::updater_basename);
+                    (void)process::run({"/usr/bin/codesign", {"--force", "--sign", "-", dst_helper.string()}, {}, {}, false});
+                }
                 (void)process::run({"/usr/bin/codesign",
                                     {"--force", "--sign", "-", "--preserve-metadata=entitlements", app_bundle.string()},
                                     {}, {}, false});
@@ -1114,6 +1160,7 @@ Result<> cmd_package(Context& c) {
         po.os = os;
         po.arch = arch;
         po.entry = entry;
+        po.url_schemes = url_schemes;
         po.zstd = zstd;
         po.mtime = mtime;
         po.progress = c.progress("compressing");
@@ -1178,6 +1225,13 @@ Result<> cmd_package(Context& c) {
             if (!cli_entry.empty()) {
                 setup["cli_name"] = cli_name;
                 setup["cli_entry"] = cli_entry;
+            }
+            if (!url_schemes.empty()) {
+                setup["url_schemes"] = url_schemes;
+            }
+            setup["allow_custom_dir"] = allow_custom_install_dir;
+            if (!default_install_dir.empty()) {
+                setup["default_install_dir"] = default_install_dir;
             }
             DIST_TRY(fs::write_file_atomic(work / "setup.json", setup.dump(2)));
             DIST_TRY(fs::write_file_atomic(work / "root.json", root_text));
@@ -1313,6 +1367,7 @@ Result<> cmd_package(Context& c) {
             lo.icon = effective_icon;
             lo.cli_name = cli_name;
             lo.cli_entry = cli_entry;
+            lo.url_schemes = url_schemes;
             lo.zstd = zstd;
             lo.mtime = mtime;
             auto add_linux_art = [&](std::string kind, const package::LinuxPackageResult& lr) {
@@ -1601,6 +1656,9 @@ Result<> cmd_inspect(Context& c) {
     c.info(std::format("{} ({}) {}", m.app_name, m.app_id, m.version.to_string()));
     c.info(std::format("  platform  {}/{}", m.os, m.arch));
     c.info(std::format("  entry     {}", m.entry));
+    if (!m.url_schemes.empty()) {
+        c.info(std::format("  schemes   {}", package::join_url_schemes(m.url_schemes)));
+    }
     c.info(std::format("  created   {}", platform::format_rfc3339(m.created)));
     c.info(std::format("  entries   {} ({} bytes)", m.files.size(), m.total_bytes()));
     c.info("  signature valid (release role)");
@@ -1628,14 +1686,16 @@ Result<> cmd_verify(Context& c) {
 
 Result<core::Layout> layout_from_args(const Context& c) {
     if (auto r = c.args.value("install-root")) return core::Layout{fs::from_utf8(*r)};
+    if (auto r = c.args.value("install-dir")) return core::Layout{fs::from_utf8(*r)};
     std::string app_id;
     if (auto id = c.args.value("app-id")) {
         app_id = *id;
     } else if (auto cfg = config_for(c)) {
         app_id = cfg->app_id;
     } else {
-        return fail(Errc::invalid_argument, "pass --app-id or --install-root");
+        return fail(Errc::invalid_argument, "pass --app-id or --install-root / --install-dir");
     }
+    if (auto found = core::discover_installed_root(app_id)) return core::Layout{*found};
     DIST_ASSIGN(const auto root, core::default_install_root(app_id));
     return core::Layout{root};
 }
@@ -1643,14 +1703,17 @@ Result<core::Layout> layout_from_args(const Context& c) {
 Result<> cmd_install(Context& c) {
     if (c.args.positional().empty()) return fail(Errc::invalid_argument, "usage: distributor install <setup|package.distpkg>");
     const stdfs::path input = fs::from_utf8(c.args.positional().front());
+    const auto explicit_root = c.args.value("install-root") ? c.args.value("install-root") : c.args.value("install-dir");
     DIST_ASSIGN(const auto bundle, package::find_bundle(input));
     if (bundle) {
         process::SpawnOptions o;
         o.executable = stdfs::absolute(input);
-        if (auto r = c.args.value("install-root")) o.args = {"--root", *r};
+        if (explicit_root) o.args = {"--root", *explicit_root};
         if (c.quiet) o.args.emplace_back("--quiet");
+        if (c.args.flag("yes")) o.args.emplace_back("--yes");
         if (c.args.flag("no-desktop")) o.args.emplace_back("--no-desktop");
         if (c.args.flag("no-cli")) o.args.emplace_back("--no-cli");
+        if (c.args.flag("no-url-schemes")) o.args.emplace_back("--no-url-schemes");
         if (auto cld = c.args.value("cli-link-dir")) {
             o.args.emplace_back("--cli-link-dir");
             o.args.emplace_back(*cld);
@@ -1666,7 +1729,7 @@ Result<> cmd_install(Context& c) {
     core::InstallOptions o;
     o.package = input;
     o.root_metadata = root_text;
-    if (auto r = c.args.value("install-root")) o.install_root = fs::from_utf8(*r);
+    if (explicit_root) o.install_root = fs::from_utf8(*explicit_root);
     o.channel = c.args.value("channel").value_or("stable");
     o.source_url = c.args.value("source").value_or("");
     DIST_ASSIGN(o.launcher_binary, find_stub(c, "distributor-launcher"));
@@ -1683,6 +1746,12 @@ Result<> cmd_install(Context& c) {
                 DIST_ASSIGN(o.cli_shim_binary, find_stub(c, core::cli_shim_basename));
             }
         }
+    }
+    if (c.args.flag("no-url-schemes")) {
+        o.url_schemes = std::vector<std::string>{};
+    } else if (auto us = c.args.values("url-scheme"); !us.empty()) {
+        DIST_ASSIGN(auto parsed_schemes, parse_url_scheme_args(us));
+        o.url_schemes = std::move(parsed_schemes);
     }
     o.desktop_integration = !c.args.flag("no-desktop");
     o.progress = c.progress("installing");
@@ -1738,6 +1807,9 @@ Result<> cmd_repair(Context& c) {
     o.launcher_name = s.launcher;
     o.cli_name = s.cli_name;
     o.cli_entry = s.cli_entry;
+    o.icon = s.icon;
+    o.publisher = s.publisher;
+    if (!s.url_schemes.empty()) o.url_schemes = s.url_schemes;
     if (auto l = find_stub(c, "distributor-launcher")) o.launcher_binary = *l;
     if (!s.cli_entry.empty()) {
         if (auto sh = find_stub(c, core::cli_shim_basename)) o.cli_shim_binary = *sh;
@@ -1924,6 +1996,8 @@ Packaging and release
               [--target OS] [--arch arm64|x64|universal|all]... [--input DIR]
               [--input-arm64 DIR] [--input-x64 DIR] [--input-universal DIR]
               [--artifact-name NAME] [--cli-entry PATH] [--cli-name NAME] [--no-cli]
+              [--url-scheme SCHEME]... [--no-url-schemes]
+              [--default-install-dir PATH] [--no-custom-dir]
               [--version V] [--format F]... [--sign] [--notarize] [--out DIR]
   sign        OS-sign & verify an artifact (macOS codesign+notarytool+stapler / Windows signtool)
               <artifact> [--platform macos|windows] [--identity ID] [--installer-identity ID]
@@ -1939,8 +2013,8 @@ Inspection
   verify      verify signature and every file of a package       <pkg> [--root-metadata F]
 
 Installation (for testing and administration)
-  install     install from a setup executable or a .distpkg     <file> [--install-root DIR]
-  uninstall   remove an installation                             [--app-id ID|--install-root DIR]
+  install     install from a setup executable or a .distpkg     <file> [--install-dir DIR]
+  uninstall   remove an installation                             [--app-id ID|--install-dir DIR]
   rollback    switch back to the last known good version
   repair      verify an installation; reinstall with --package
 
@@ -1983,8 +2057,8 @@ int main(int argc, char** argv) {
     }
     const tools::Args args(argc, argv, 2,
                            {"json", "dry-run", "verbose", "quiet", "help", "force", "mandatory", "no-desktop", "keep-desktop",
-                            "no-cli", "non-interactive", "sign", "notarize", "no-spctl", "rotate-root", "allow-arch-only",
-                            "keep-signatures"});
+                            "no-cli", "no-url-schemes", "no-custom-dir", "yes", "non-interactive", "sign", "notarize",
+                            "no-spctl", "rotate-root", "allow-arch-only", "keep-signatures"});
     if (args.missing_value()) {
         std::fprintf(stderr, "error: option --%s needs a value\n", args.missing_value()->c_str());
         return exit_usage;

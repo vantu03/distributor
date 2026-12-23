@@ -85,6 +85,11 @@ public:
     [[nodiscard]] std::string base_url() const { return std::format("http://127.0.0.1:{}/", port_); }
     [[nodiscard]] int request_count() const noexcept { return requests_.load(); }
     [[nodiscard]] int range_request_count() const noexcept { return range_requests_.load(); }
+    [[nodiscard]] int active_connections() const noexcept { return active_connections_.load(); }
+    [[nodiscard]] std::vector<std::uint64_t> range_offsets() const {
+        const std::scoped_lock lk(range_mu_);
+        return range_offsets_;
+    }
 
     // Fault injection & auth verification knobs.
     void fail_next_with_503(int count) { fail_503_.store(count); }
@@ -199,6 +204,10 @@ private:
                 try {
                     const auto requested = std::stoull(lower_req.substr(rpos + 15, dash - (rpos + 15)));
                     range_requests_.fetch_add(1);
+                    {
+                        const std::scoped_lock lk(range_mu_);
+                        range_offsets_.push_back(requested);
+                    }
                     if (!ignore_range_.load()) {
                         start = requested;
                         has_range = true;
@@ -281,8 +290,10 @@ private:
             int nosig = 1;
             ::setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &nosig, sizeof(nosig));
 #endif
+            active_connections_.fetch_add(1);
             handle(client);
             close_socket(client);
+            active_connections_.fetch_sub(1);
         }
     }
 
@@ -292,6 +303,9 @@ private:
     std::atomic<bool> stopping_{false};
     std::atomic<int> requests_{0};
     std::atomic<int> range_requests_{0};
+    std::atomic<int> active_connections_{0};
+    mutable std::mutex range_mu_;
+    std::vector<std::uint64_t> range_offsets_;
     std::atomic<int> fail_503_{0};
     std::atomic<std::uint64_t> truncate_pkg_at_{0};
     std::atomic<bool> ignore_range_{false};

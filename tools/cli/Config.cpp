@@ -47,6 +47,34 @@ Result<std::optional<CliConfig>> parse_cli_node(const YAML::Node& parent, std::s
     return std::optional<CliConfig>{cli};
 }
 
+Result<std::optional<std::vector<std::string>>> parse_url_schemes_node(const YAML::Node& parent,
+                                                                       std::string_view context) {
+    const YAML::Node n = parent["url_schemes"];
+    if (!n) return std::optional<std::vector<std::string>>{};
+    if (n.IsNull()) return std::optional<std::vector<std::string>>{std::vector<std::string>{}};
+    std::vector<std::string> raw;
+    if (n.IsSequence()) {
+        for (const auto& item : n) {
+            if (!item.IsScalar()) {
+                return fail(Errc::invalid_argument,
+                            std::string(context) + ".url_schemes entries must be strings");
+            }
+            raw.push_back(item.as<std::string>());
+        }
+    } else if (n.IsScalar()) {
+        const std::string val = n.as<std::string>();
+        if (val == "false" || val == "off" || val == "none") {
+            return std::optional<std::vector<std::string>>{std::vector<std::string>{}};
+        }
+        raw.push_back(val);
+    } else {
+        return fail(Errc::invalid_argument,
+                    std::string(context) + ".url_schemes must be a list of scheme names (e.g. [myapp])");
+    }
+    DIST_ASSIGN(auto normalized, package::normalize_url_schemes(raw));
+    return std::optional<std::vector<std::string>>{std::move(normalized)};
+}
+
 }  // namespace
 
 Result<Config> load_config(const std::filesystem::path& file) {
@@ -58,7 +86,8 @@ Result<Config> load_config(const std::filesystem::path& file) {
     try {
         const YAML::Node root = YAML::Load(text);
         if (!root.IsMap()) return fail(Errc::invalid_argument, fs::to_utf8(file) + ": top level must be a mapping");
-        static const std::set<std::string> known = {"app", "build", "targets", "updates", "signing", "publish", "output", "package"};
+        static const std::set<std::string> known = {"app",     "build",   "targets", "updates", "signing",
+                                                    "publish", "output",  "package", "install"};
         for (const auto& kv : root) {
             const auto key = kv.first.as<std::string>();
             if (!known.contains(key)) return fail(Errc::invalid_argument, std::format("{}: unknown section '{}'", fs::to_utf8(file), key));
@@ -71,6 +100,8 @@ Result<Config> load_config(const std::filesystem::path& file) {
             read(app, "entry", c.entry);
             read(app, "icon", c.icon);
             DIST_ASSIGN(c.cli, parse_cli_node(app, "app"));
+            DIST_ASSIGN(auto app_schemes, parse_url_schemes_node(app, "app"));
+            if (app_schemes) c.url_schemes = std::move(*app_schemes);
         }
         if (const auto b = root["build"]) {
             read(b, "provider", c.build_provider);
@@ -104,6 +135,8 @@ Result<Config> load_config(const std::filesystem::path& file) {
                 read(v, "entry", tc.entry);
                 read(v, "icon", tc.icon);
                 DIST_ASSIGN(tc.cli, parse_cli_node(v, "targets." + kv.first.as<std::string>()));
+                DIST_ASSIGN(tc.url_schemes, parse_url_schemes_node(v, "targets." + kv.first.as<std::string>()));
+                read(v, "default_install_dir", tc.default_install_dir);
                 read(v, "on_conflict", tc.on_conflict);
                 read(v, "lipo", tc.lipo);
                 c.targets[kv.first.as<std::string>()] = std::move(tc);
@@ -153,6 +186,11 @@ Result<Config> load_config(const std::filesystem::path& file) {
         if (const auto p = root["package"]) {
             read(p, "zstd_level", c.zstd_level);
             read(p, "artifact_name", c.artifact_name);
+        }
+        if (const auto ins = root["install"]) {
+            if (!ins.IsMap()) return fail(Errc::invalid_argument, "install section must be a mapping");
+            read(ins, "allow_custom_dir", c.allow_custom_install_dir);
+            read(ins, "default_dir", c.default_install_dir);
         }
     } catch (const YAML::Exception& e) {
         return fail(Errc::invalid_argument, std::format("{}: {}", fs::to_utf8(file), e.what()));
@@ -243,11 +281,13 @@ Result<> validate_config(const Config& c) {
         return {};
     };
     DIST_TRY(validate_cli(c.cli, "app"));
+    DIST_TRY(package::normalize_url_schemes(c.url_schemes));
     static const std::set<std::string> formats = {"distpkg", "setup", "tar.zst", "zip", "deb",
                                                   "rpm",     "sqfs",  "appimage", "dmg", "pkg"};
     for (const auto& [os, t] : c.targets) {
         if (!platform::is_supported_os(os)) return fail(Errc::invalid_argument, "unknown target OS " + os);
         DIST_TRY(validate_cli(t.cli, "targets." + os));
+        if (t.url_schemes) DIST_TRY(package::normalize_url_schemes(*t.url_schemes));
         for (const auto& f : t.formats) {
             if (!formats.contains(f)) {
                 return fail(Errc::unsupported,
@@ -276,6 +316,17 @@ Result<> validate_config(const Config& c) {
     if (!package::is_valid_channel(c.channel)) return fail(Errc::invalid_argument, "updates.channel is invalid");
     if (c.metadata_expiry_days < 1 || c.metadata_expiry_days > 3650) return fail(Errc::invalid_argument, "updates.metadata_expiry_days out of range");
     if (c.zstd_level < 1 || c.zstd_level > 22) return fail(Errc::invalid_argument, "package.zstd_level must be 1..22");
+    auto validate_dir_tmpl = [](std::string_view tmpl, std::string_view ctx) -> Result<> {
+        if (tmpl.empty()) return {};
+        if (tmpl.find('\0') != std::string_view::npos || tmpl.find("..") != std::string_view::npos) {
+            return fail(Errc::unsafe_path, std::format("{} must not contain '..' or control characters", ctx));
+        }
+        return {};
+    };
+    DIST_TRY(validate_dir_tmpl(c.default_install_dir, "install.default_dir"));
+    for (const auto& [os, t] : c.targets) {
+        DIST_TRY(validate_dir_tmpl(t.default_install_dir, "targets." + os + ".default_install_dir"));
+    }
     return {};
 }
 

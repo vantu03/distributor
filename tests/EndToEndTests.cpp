@@ -515,9 +515,9 @@ TEST_CASE("In-place macOS .app bundle and Linux directory self-update via delta 
 
     // Package signed v1.0.0 & v1.1.0 .distpkg plus signed 1.0.0 -> 1.1.0 .distdelta.
     package::PackOptions po1{src_v1, repo / "app-1.0.0.distpkg", "com.example.inplace", "DemoApp",
-                             *Version::parse("1.0.0"), os_name, arch_name, entry_rel, {.level = 1}, 0, nullptr};
+                             *Version::parse("1.0.0"), os_name, arch_name, entry_rel, {.level = 1}, 0, nullptr, {}};
     package::PackOptions po2{src_v2, repo / "app-1.1.0.distpkg", "com.example.inplace", "DemoApp",
-                             *Version::parse("1.1.0"), os_name, arch_name, entry_rel, {.level = 1}, 0, nullptr};
+                             *Version::parse("1.1.0"), os_name, arch_name, entry_rel, {.level = 1}, 0, nullptr, {}};
     const auto p1 = *package::create_package(po1, keys.release, CancelToken{});
     const auto p2 = *package::create_package(po2, keys.release, CancelToken{});
     const auto delta = *package::create_delta(

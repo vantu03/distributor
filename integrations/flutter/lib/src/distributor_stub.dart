@@ -55,6 +55,8 @@ final class DistributorClient {
   }
 
   List<DistributorLogEntry> drainLogs() => const [];
+  Stream<DistributorEvent> get events => const Stream<DistributorEvent>.empty();
+  List<DistributorEvent> drainEvents() => const [];
 
   DistributorInstallInfo getInstallInfo() => DistributorInstallInfo(
         appId: _options.appId ?? '',
@@ -103,9 +105,27 @@ final class DistributorClient {
     );
   }
 
+  PreflightResult preflight({
+    int requiredBytes = 0,
+    int extraMarginBytes = 0,
+  }) =>
+      PreflightResult(
+        ok: false,
+        diskSpaceOk: false,
+        writable: false,
+        requiredBytes: requiredBytes + extraMarginBytes,
+        shortfallBytes: requiredBytes + extraMarginBytes,
+        issues: const {PreflightIssue.unsupportedInstall},
+        message:
+            'In-app installer/updater is not supported on this platform; handle updates externally.',
+      );
+
   Stream<DownloadProgress> downloadUpdatesStream() => Stream.error(_unsupportedInstall);
   Future<void> downloadUpdates({void Function(DownloadProgress)? onProgress}) =>
       Future.error(_unsupportedInstall);
+  bool pauseActiveDownload() => false;
+  bool resumeActiveDownload() => false;
+  bool get isDownloadPaused => false;
   void cancelActiveOperation() {}
   void apply({
     bool restart = true,

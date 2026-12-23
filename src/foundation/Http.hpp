@@ -22,6 +22,8 @@ struct Request {
     std::chrono::seconds stall_timeout{60};
     // Permit plain http:// to non-loopback hosts (tests and intranets only).
     bool allow_insecure_http = false;
+    // Optional observer invoked right before backing off for a retryable failure.
+    std::function<void(int attempt, const Error& err)> on_retry;
 };
 
 struct RetryPolicy {

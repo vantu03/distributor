@@ -37,6 +37,8 @@ final class DistributorException implements Exception {
   final String statusName;
   final String message;
 
+  bool get isPermissionDenied => statusCode == 4;
+  bool get isDiskFull => statusCode == 5;
   bool get isBusy => statusCode == 7;
   bool get isCancelled => statusCode == 8;
   bool get isUnsupported => statusCode == 21;
@@ -81,6 +83,7 @@ final class DistributorInstallInfo {
     this.autoUpdate = false,
     this.cliName = '',
     this.cliBinDir = '',
+    this.urlSchemes = const [],
   });
 
   final String appId;
@@ -106,6 +109,9 @@ final class DistributorInstallInfo {
   /// On Windows (where Distributor never mutates `HKCU\Environment\Path`), apps
   /// can display this path with a Copy PATH button in Settings.
   final String cliBinDir;
+
+  /// Optional custom URL schemes registered for deep linking (e.g. `['myapp']`).
+  final List<String> urlSchemes;
 }
 
 final class DistributorUpdateInfo {
@@ -154,6 +160,7 @@ enum DownloadStage {
   fallingBackToFull,
   extracting,
   completed,
+  paused,
 }
 
 /// Typed download and staging progress snapshot emitted directly by Distributor
@@ -203,6 +210,9 @@ final class DownloadProgress {
   int get received => receivedBytes;
   int get total => totalBytes;
 
+  /// `true` when the active download is paused in Distributor Core.
+  bool get isPaused => stage == DownloadStage.paused;
+
   /// `true` when [totalBytes] is unknown (`0`) and the operation has not yet
   /// reached [DownloadStage.completed].
   bool get isIndeterminate =>
@@ -215,6 +225,202 @@ final class DownloadProgress {
   int get percent => (fraction * 100).round();
 }
 
+/// Specific blocking issue reported by Distributor Core's preflight check.
+enum PreflightIssue {
+  unsupportedInstall,
+  insufficientDiskSpace,
+  stagingNotWritable,
+  installNotWritable,
+  readOnlyFilesystem,
+  updateInProgress,
+  incompatibleArch,
+  alreadyInstalled,
+}
+
+/// Structured pre-download preflight report produced by Distributor Core
+/// (disk space, write permissions, read-only mount, elevation, and lock state).
+final class PreflightResult {
+  const PreflightResult({
+    required this.ok,
+    required this.diskSpaceOk,
+    required this.writable,
+    this.stagingWritable = false,
+    this.installWritable = false,
+    this.requiresElevation = false,
+    this.readOnlyFilesystem = false,
+    this.updateInProgress = false,
+    this.requiredBytes = 0,
+    this.availableBytes = 0,
+    this.shortfallBytes = 0,
+    this.stagingAvailableBytes = 0,
+    this.installAvailableBytes = 0,
+    this.stagingPath = '',
+    this.installPath = '',
+    this.issues = const <PreflightIssue>{},
+    this.message = '',
+  });
+
+  /// `true` when all blocking preflight checks passed and download can proceed.
+  final bool ok;
+
+  /// `true` when [availableBytes] >= [requiredBytes] on staging & target volumes.
+  final bool diskSpaceOk;
+
+  /// `true` when staging is directly writable and install target is directly
+  /// writable or supports OS elevation ([requiresElevation]).
+  final bool writable;
+
+  /// `true` when staging/cache/state directories are directly writable.
+  final bool stagingWritable;
+
+  /// `true` when the installation target directory is directly writable.
+  final bool installWritable;
+
+  /// `true` when OS elevation (`osascript` on macOS `/Applications` or `pkexec`
+  /// on Linux `/opt`) will be prompted on apply. Informational (does not block).
+  final bool requiresElevation;
+
+  /// `true` when the staging or installation volume is mounted read-only.
+  final bool readOnlyFilesystem;
+
+  /// `true` when another process currently holds the update lock.
+  final bool updateInProgress;
+
+  /// Estimated minimum free bytes required on the limiting volume.
+  final int requiredBytes;
+
+  /// Free bytes available to the current user on the limiting volume.
+  final int availableBytes;
+
+  /// Additional bytes needed (`max(0, requiredBytes - availableBytes)`).
+  final int shortfallBytes;
+
+  /// Free bytes available on the staging/cache volume.
+  final int stagingAvailableBytes;
+
+  /// Free bytes available on the installation target volume.
+  final int installAvailableBytes;
+
+  final String stagingPath;
+  final String installPath;
+
+  /// Set of blocking [PreflightIssue] flags (empty when [ok] is `true`).
+  final Set<PreflightIssue> issues;
+
+  /// Human-readable diagnostic summary from Distributor Core.
+  final String message;
+
+  bool get hasInsufficientDiskSpace =>
+      issues.contains(PreflightIssue.insufficientDiskSpace);
+
+  bool get hasPermissionIssue =>
+      issues.contains(PreflightIssue.stagingNotWritable) ||
+      issues.contains(PreflightIssue.installNotWritable) ||
+      issues.contains(PreflightIssue.readOnlyFilesystem);
+}
+
+/// Structured lifecycle & diagnostic event types emitted by Distributor Core.
+enum DistributorEventType {
+  checkStarted,
+  checkCompleted,
+  checkFailed,
+  preflightCompleted,
+  preflightFailed,
+  downloadStarted,
+  downloadRetry,
+  downloadCompleted,
+  downloadFailed,
+  downloadCancelled,
+  verifyStarted,
+  verifyFailed,
+  deltaFallback,
+  stageStarted,
+  stageCompleted,
+  applyStarted,
+  applyFailed,
+  healthyMarked,
+  rollbackTriggered,
+  rootRotated,
+  downloadPaused,
+  downloadResumed,
+}
+
+/// Immutable structured update lifecycle event emitted by Distributor Core for
+/// application observability, analytics (Firebase/Sentry), and UI diagnostics.
+final class DistributorEvent {
+  const DistributorEvent({
+    required this.type,
+    required this.typeName,
+    this.errorCode = 0,
+    this.errorName = 'ok',
+    this.usingDelta = false,
+    this.attempt = 0,
+    required this.timestamp,
+    this.nativeError = 0,
+    this.duration = Duration.zero,
+    this.bytes = 0,
+    this.totalBytes = 0,
+    this.version = '',
+    this.fromVersion = '',
+    this.message = '',
+  });
+
+  final DistributorEventType type;
+
+  /// Canonical snake_case name from Core (e.g. `delta_fallback`, `download_retry`).
+  final String typeName;
+
+  /// Distributor status code (`0` = ok, `4` = permission_denied, `5` = disk_full,
+  /// `8` = cancelled, `9` = network, `10` = http_status, `15` = hash_mismatch, etc.).
+  final int errorCode;
+
+  /// Canonical error status name from Core (e.g. `ok`, `disk_full`, `hash_mismatch`).
+  final String errorName;
+
+  final bool usingDelta;
+
+  /// 1-based attempt index for [DistributorEventType.downloadRetry], `0` otherwise.
+  final int attempt;
+
+  /// UTC timestamp when the event was recorded in Core.
+  final DateTime timestamp;
+
+  /// Native OS errno / GetLastError or HTTP status code (e.g. `503`), `0` if none.
+  final int nativeError;
+
+  final Duration duration;
+  final int bytes;
+  final int totalBytes;
+  final String version;
+  final String fromVersion;
+  final String message;
+
+  bool get isError => errorCode != 0;
+
+  /// Returns a flat map of primitive values (`String`/`int`) ready for analytics
+  /// SDKs such as Firebase Analytics or Sentry breadcrumbs.
+  Map<String, Object> toAnalyticsMap() => <String, Object>{
+        'event': typeName,
+        'error_code': errorCode,
+        'error_name': errorName,
+        'native_error': nativeError,
+        'using_delta': usingDelta ? 1 : 0,
+        'attempt': attempt,
+        'duration_ms': duration.inMilliseconds,
+        'bytes': bytes,
+        'total_bytes': totalBytes,
+        if (version.isNotEmpty) 'version': version,
+        if (fromVersion.isNotEmpty) 'from_version': fromVersion,
+        if (message.isNotEmpty) 'message': message,
+      };
+
+  @override
+  String toString() =>
+      'DistributorEvent($typeName, error=$errorName/$errorCode, '
+      'native=$nativeError, v=$version, delta=$usingDelta'
+      '${message.isNotEmpty ? ', msg=$message' : ''})';
+}
+
 final class DistributorClientOptions {
   const DistributorClientOptions({
     this.installRoot,
@@ -223,6 +429,7 @@ final class DistributorClientOptions {
     this.allowInsecureHttp = false,
     this.logLevel = DistributorLogLevel.info,
     this.onLog,
+    this.onEvent,
     this.appId,
     this.currentVersion,
     this.trustedRootMetadata,
@@ -241,6 +448,7 @@ final class DistributorClientOptions {
   final bool allowInsecureHttp;
   final DistributorLogLevel logLevel;
   final void Function(DistributorLogEntry entry)? onLog;
+  final void Function(DistributorEvent event)? onEvent;
   final String? appId;
   final String? currentVersion;
   final String? trustedRootMetadata;

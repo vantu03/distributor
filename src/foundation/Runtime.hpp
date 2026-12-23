@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -44,12 +45,52 @@ private:
     LogLevel min_level_ = LogLevel::info;
 };
 
-// Cooperative cancellation shared between a caller and a worker.
+// Cooperative cancellation and pause/resume shared between a caller and a worker.
 class CancelToken {
 public:
-    CancelToken() : flag_(std::make_shared<std::atomic<bool>>(false)) {}
-    void cancel() const noexcept { flag_->store(true, std::memory_order_release); }
-    [[nodiscard]] bool cancelled() const noexcept { return flag_->load(std::memory_order_acquire); }
+    CancelToken() : state_(std::make_shared<State>()) {}
+    void cancel() const noexcept {
+        {
+            const std::scoped_lock lk(state_->mu);
+            state_->cancelled.store(true, std::memory_order_release);
+            state_->paused.store(false, std::memory_order_release);
+        }
+        state_->cv.notify_all();
+    }
+    [[nodiscard]] bool cancelled() const noexcept {
+        return state_->cancelled.load(std::memory_order_acquire);
+    }
+
+    // Cooperative pause/resume: pause signals active HTTP transfer loops to
+    // flush and close `.partial` and release the socket cleanly, then block in
+    // wait_while_paused() until resume() or cancel() is called.
+    void pause() const noexcept {
+        if (cancelled()) return;
+        const std::scoped_lock lk(state_->mu);
+        if (!state_->cancelled.load(std::memory_order_acquire)) {
+            state_->paused.store(true, std::memory_order_release);
+        }
+    }
+    void resume() const noexcept {
+        {
+            const std::scoped_lock lk(state_->mu);
+            state_->paused.store(false, std::memory_order_release);
+        }
+        state_->cv.notify_all();
+    }
+    [[nodiscard]] bool paused() const noexcept {
+        return state_->paused.load(std::memory_order_acquire) && !cancelled();
+    }
+    // Waits on condition_variable while paused. Returns true on resume, false if cancelled.
+    [[nodiscard]] bool wait_while_paused() const {
+        std::unique_lock lk(state_->mu);
+        state_->cv.wait(lk, [this] {
+            return state_->cancelled.load(std::memory_order_acquire) ||
+                   !state_->paused.load(std::memory_order_acquire);
+        });
+        return !state_->cancelled.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] Result<> check() const {
         if (cancelled()) {
             return fail(Errc::cancelled, "operation cancelled");
@@ -58,7 +99,13 @@ public:
     }
 
 private:
-    std::shared_ptr<std::atomic<bool>> flag_;
+    struct State {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> cancelled{false};
+        std::atomic<bool> paused{false};
+    };
+    std::shared_ptr<State> state_;
 };
 
 // Progress callback: bytes done / total (total 0 when unknown).

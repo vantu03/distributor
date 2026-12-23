@@ -3,7 +3,7 @@ description: >-
   Native app updater & packager for Flutter with self-managed UI: bring your
   own UI for in-app desktop updates, deltas & rollback; check-only on iOS,
   Android, and Web.
-version: 1.0.7
+version: 1.0.8
 repository: https://github.com/vantu03/distributor
 
 executables:

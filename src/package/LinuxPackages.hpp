@@ -34,6 +34,7 @@ struct LinuxPackageOptions {
     std::string icon;        // optional icon relative to input_dir
     std::string cli_name;    // optional CLI command symlinked into /usr/bin/<cli_name>
     std::string cli_entry;   // optional CLI executable relative to input_dir
+    std::vector<std::string> url_schemes;  // optional custom URL schemes (x-scheme-handler/<scheme>)
     ZstdOptions zstd;
     std::int64_t mtime = 0;
 };

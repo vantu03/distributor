@@ -119,11 +119,32 @@ ffi.Pointer<c.distributor_http_header> _allocHeaders(
 }
 
 final class DistributorClient {
-  DistributorClient._(this._ctx, this._onLog);
+  DistributorClient._(this._ctx, this._onLog, this._onEvent) {
+    final ctx = _ctx;
+    if (ctx != null) {
+      _eventCb = ffi.NativeCallable<c.distributor_event_fn_native>.listener(
+        (ffi.Pointer<ffi.Void> _, ffi.Pointer<c.distributor_event> _) {
+          drainEvents();
+        },
+      );
+      c.distributor_set_event_callback(
+        ctx,
+        _eventCb!.nativeFunction,
+        ffi.nullptr,
+      );
+    }
+  }
 
   ffi.Pointer<c.distributor_context>? _ctx;
   ffi.Pointer<c.distributor_operation>? _activeOp;
   final void Function(DistributorLogEntry entry)? _onLog;
+  final void Function(DistributorEvent event)? _onEvent;
+  ffi.NativeCallable<c.distributor_event_fn_native>? _eventCb;
+  final StreamController<DistributorEvent> _eventController =
+      StreamController<DistributorEvent>.broadcast();
+
+  /// Broadcast stream of structured lifecycle events emitted by Distributor Core.
+  Stream<DistributorEvent> get events => _eventController.stream;
 
   static DistributorUserPaths getUserPathsForApp(String appId) {
     _ensureAbi();
@@ -200,7 +221,7 @@ final class DistributorClient {
       if (st != c.DISTRIBUTOR_OK) {
         throw _exceptionFor(st);
       }
-      return DistributorClient._(outCtx.value, options.onLog);
+      return DistributorClient._(outCtx.value, options.onLog, options.onEvent);
     });
   }
 
@@ -235,6 +256,101 @@ final class DistributorClient {
     return entries;
   }
 
+  static DistributorEventType _eventTypeFromNative(int type) {
+    switch (type) {
+      case c.DISTRIBUTOR_EVENT_CHECK_STARTED:
+        return DistributorEventType.checkStarted;
+      case c.DISTRIBUTOR_EVENT_CHECK_COMPLETED:
+        return DistributorEventType.checkCompleted;
+      case c.DISTRIBUTOR_EVENT_CHECK_FAILED:
+        return DistributorEventType.checkFailed;
+      case c.DISTRIBUTOR_EVENT_PREFLIGHT_COMPLETED:
+        return DistributorEventType.preflightCompleted;
+      case c.DISTRIBUTOR_EVENT_PREFLIGHT_FAILED:
+        return DistributorEventType.preflightFailed;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_STARTED:
+        return DistributorEventType.downloadStarted;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_RETRY:
+        return DistributorEventType.downloadRetry;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_COMPLETED:
+        return DistributorEventType.downloadCompleted;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_FAILED:
+        return DistributorEventType.downloadFailed;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_CANCELLED:
+        return DistributorEventType.downloadCancelled;
+      case c.DISTRIBUTOR_EVENT_VERIFY_STARTED:
+        return DistributorEventType.verifyStarted;
+      case c.DISTRIBUTOR_EVENT_VERIFY_FAILED:
+        return DistributorEventType.verifyFailed;
+      case c.DISTRIBUTOR_EVENT_DELTA_FALLBACK:
+        return DistributorEventType.deltaFallback;
+      case c.DISTRIBUTOR_EVENT_STAGE_STARTED:
+        return DistributorEventType.stageStarted;
+      case c.DISTRIBUTOR_EVENT_STAGE_COMPLETED:
+        return DistributorEventType.stageCompleted;
+      case c.DISTRIBUTOR_EVENT_APPLY_STARTED:
+        return DistributorEventType.applyStarted;
+      case c.DISTRIBUTOR_EVENT_APPLY_FAILED:
+        return DistributorEventType.applyFailed;
+      case c.DISTRIBUTOR_EVENT_HEALTHY_MARKED:
+        return DistributorEventType.healthyMarked;
+      case c.DISTRIBUTOR_EVENT_ROLLBACK_TRIGGERED:
+        return DistributorEventType.rollbackTriggered;
+      case c.DISTRIBUTOR_EVENT_ROOT_ROTATED:
+        return DistributorEventType.rootRotated;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_PAUSED:
+        return DistributorEventType.downloadPaused;
+      case c.DISTRIBUTOR_EVENT_DOWNLOAD_RESUMED:
+        return DistributorEventType.downloadResumed;
+      default:
+        return DistributorEventType.checkStarted;
+    }
+  }
+
+  /// Drains buffered structured lifecycle events from Core's thread-safe FIFO,
+  /// forwarding each event to [onEvent] and the [events] broadcast stream.
+  List<DistributorEvent> drainEvents() {
+    final ctx = _ctx;
+    if (ctx == null) return const [];
+    final popped = <DistributorEvent>[];
+    using((arena) {
+      final raw = arena<c.distributor_event>();
+      c.distributor_event_init(raw);
+      while (c.distributor_pop_event(ctx, raw) != 0) {
+        try {
+          final ev = DistributorEvent(
+            type: _eventTypeFromNative(raw.ref.type),
+            typeName: _cStr(c.distributor_event_type_name(raw.ref.type)),
+            errorCode: raw.ref.error_code,
+            errorName: _cStr(c.distributor_status_name(raw.ref.error_code)),
+            usingDelta: raw.ref.using_delta != 0,
+            attempt: raw.ref.attempt,
+            timestamp: DateTime.fromMillisecondsSinceEpoch(
+              raw.ref.timestamp_unix_ms,
+              isUtc: true,
+            ),
+            nativeError: raw.ref.native_error,
+            duration: Duration(milliseconds: raw.ref.duration_ms),
+            bytes: raw.ref.bytes,
+            totalBytes: raw.ref.total_bytes,
+            version: _cStr(raw.ref.version),
+            fromVersion: _cStr(raw.ref.from_version),
+            message: _cStr(raw.ref.message),
+          );
+          popped.add(ev);
+          _onEvent?.call(ev);
+          if (!_eventController.isClosed) {
+            _eventController.add(ev);
+          }
+        } finally {
+          c.distributor_event_free(raw);
+          c.distributor_event_init(raw);
+        }
+      }
+    });
+    return popped;
+  }
+
   DistributorInstallInfo getInstallInfo() {
     final ctx = _requireCtx();
     return using((arena) {
@@ -263,6 +379,10 @@ final class DistributorClient {
           autoUpdate: raw.ref.auto_update != 0,
           cliName: _cStr(raw.ref.cli_name),
           cliBinDir: _cStr(raw.ref.cli_bin_dir),
+          urlSchemes: _cStr(raw.ref.url_schemes)
+              .split(',')
+              .where((s) => s.isNotEmpty)
+              .toList(growable: false),
         );
       } finally {
         c.distributor_install_info_free(raw);
@@ -503,6 +623,85 @@ final class DistributorClient {
     });
   }
 
+  static Set<PreflightIssue> _preflightIssuesFromMask(int mask) {
+    if (mask == 0) return const <PreflightIssue>{};
+    final out = <PreflightIssue>{};
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_UNSUPPORTED_INSTALL) != 0) {
+      out.add(PreflightIssue.unsupportedInstall);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_INSUFFICIENT_DISK_SPACE) != 0) {
+      out.add(PreflightIssue.insufficientDiskSpace);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_STAGING_NOT_WRITABLE) != 0) {
+      out.add(PreflightIssue.stagingNotWritable);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_INSTALL_NOT_WRITABLE) != 0) {
+      out.add(PreflightIssue.installNotWritable);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_READ_ONLY_FILESYSTEM) != 0) {
+      out.add(PreflightIssue.readOnlyFilesystem);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_UPDATE_IN_PROGRESS) != 0) {
+      out.add(PreflightIssue.updateInProgress);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_INCOMPATIBLE_ARCH) != 0) {
+      out.add(PreflightIssue.incompatibleArch);
+    }
+    if ((mask & c.DISTRIBUTOR_PREFLIGHT_ALREADY_INSTALLED) != 0) {
+      out.add(PreflightIssue.alreadyInstalled);
+    }
+    return Set<PreflightIssue>.unmodifiable(out);
+  }
+
+  /// Runs Distributor Core's preflight check (disk space, write permissions,
+  /// read-only mount, elevation requirement, and update lock) before download.
+  ///
+  /// Uses the last checked/evaluated update automatically unless
+  /// [requiredBytes] overrides the minimum required space.
+  PreflightResult preflight({
+    int requiredBytes = 0,
+    int extraMarginBytes = 0,
+  }) {
+    final ctx = _requireCtx();
+    return using((arena) {
+      final opts = arena<c.distributor_preflight_options>();
+      c.distributor_preflight_options_init(opts);
+      opts.ref.required_bytes = requiredBytes < 0 ? 0 : requiredBytes;
+      opts.ref.extra_margin_bytes = extraMarginBytes < 0 ? 0 : extraMarginBytes;
+
+      final raw = arena<c.distributor_preflight_result>();
+      c.distributor_preflight_result_init(raw);
+      final st = c.distributor_preflight(ctx, opts, raw);
+      drainLogs();
+      if (st != c.DISTRIBUTOR_OK) {
+        throw _exceptionFor(st);
+      }
+      try {
+        return PreflightResult(
+          ok: raw.ref.ok != 0,
+          diskSpaceOk: raw.ref.disk_space_ok != 0,
+          writable: raw.ref.writable != 0,
+          stagingWritable: raw.ref.staging_writable != 0,
+          installWritable: raw.ref.install_writable != 0,
+          requiresElevation: raw.ref.requires_elevation != 0,
+          readOnlyFilesystem: raw.ref.read_only_filesystem != 0,
+          updateInProgress: raw.ref.update_in_progress != 0,
+          requiredBytes: raw.ref.required_bytes,
+          availableBytes: raw.ref.available_bytes,
+          shortfallBytes: raw.ref.shortfall_bytes,
+          stagingAvailableBytes: raw.ref.staging_available_bytes,
+          installAvailableBytes: raw.ref.install_available_bytes,
+          stagingPath: _cStr(raw.ref.staging_path),
+          installPath: _cStr(raw.ref.install_path),
+          issues: _preflightIssuesFromMask(raw.ref.issues),
+          message: _cStr(raw.ref.message),
+        );
+      } finally {
+        c.distributor_preflight_result_free(raw);
+      }
+    });
+  }
+
   static DownloadStage _stageFromNative(int stage) {
     switch (stage) {
       case c.DISTRIBUTOR_PROGRESS_STAGE_VERIFYING:
@@ -515,6 +714,8 @@ final class DistributorClient {
         return DownloadStage.extracting;
       case c.DISTRIBUTOR_PROGRESS_STAGE_COMPLETED:
         return DownloadStage.completed;
+      case c.DISTRIBUTOR_PROGRESS_STAGE_PAUSED:
+        return DownloadStage.paused;
       case c.DISTRIBUTOR_PROGRESS_STAGE_DOWNLOADING:
       default:
         return DownloadStage.downloading;
@@ -630,6 +831,42 @@ final class DistributorClient {
     }
   }
 
+  /// Pauses the active download operation cleanly (flushes `.partial` and
+  /// releases the network socket so resume continues via HTTP Range).
+  /// Returns `true` if Core accepted the pause request, or `false` if no
+  /// pausable download is currently active.
+  bool pauseActiveDownload() {
+    final op = _activeOp;
+    if (op == null) return false;
+    final st = c.distributor_operation_pause(op);
+    if (st == c.DISTRIBUTOR_OK) return true;
+    if (st == c.DISTRIBUTOR_E_STATE || st == c.DISTRIBUTOR_E_UNSUPPORTED) {
+      return false;
+    }
+    throw _exceptionFor(st);
+  }
+
+  /// Resumes a paused download operation via HTTP Range from the saved offset.
+  /// Returns `true` if Core accepted the resume request, or `false` if no
+  /// pausable download is currently active.
+  bool resumeActiveDownload() {
+    final op = _activeOp;
+    if (op == null) return false;
+    final st = c.distributor_operation_resume(op);
+    if (st == c.DISTRIBUTOR_OK) return true;
+    if (st == c.DISTRIBUTOR_E_STATE || st == c.DISTRIBUTOR_E_UNSUPPORTED) {
+      return false;
+    }
+    throw _exceptionFor(st);
+  }
+
+  /// Returns `true` when the active download operation is paused in Core.
+  bool get isDownloadPaused {
+    final op = _activeOp;
+    if (op == null) return false;
+    return c.distributor_operation_is_paused(op) != 0;
+  }
+
   void cancelActiveOperation() {
     final op = _activeOp;
     if (op != null) {
@@ -712,10 +949,17 @@ final class DistributorClient {
       c.distributor_operation_cancel(op);
     }
     drainLogs();
+    drainEvents();
     final ctx = _ctx;
     _ctx = null;
     if (ctx != null) {
+      c.distributor_set_event_callback(ctx, ffi.nullptr, ffi.nullptr);
       c.distributor_context_destroy(ctx);
+    }
+    _eventCb?.close();
+    _eventCb = null;
+    if (!_eventController.isClosed) {
+      _eventController.close();
     }
   }
 }

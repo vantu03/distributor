@@ -122,6 +122,13 @@ struct InstallState {
     std::string cli_name;
     std::string cli_entry;
     std::string cli_link;
+    // Optional registered custom URL schemes (RFC 3986, lowercase) and desktop
+    // integration metadata so updates can refresh and uninstall can clean up
+    // registered protocol handlers cleanly.
+    std::vector<std::string> url_schemes;
+    std::string icon;
+    std::string publisher;
+    bool desktop_integrated = false;
     // Non-empty for in-place bundle/directory installs whose staging & state
     // live under default_bundle_state_root (e.g. "/Applications/MiniCut.app"
     // on macOS or "/opt/com.vantu.minicut" / "~/Apps/MiniCut" on Linux).

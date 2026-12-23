@@ -41,6 +41,7 @@ add_library(distributor_package STATIC
     package/CodeSign.cpp
     package/Metadata.cpp
     package/Package.cpp
+    package/Plist.cpp
     package/Delta.cpp
     package/Bundle.cpp
 )

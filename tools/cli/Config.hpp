@@ -26,6 +26,8 @@ struct TargetConfig {
     std::string entry;                         // entry executable override
     std::string icon;                          // per-OS icon override (.ico / .icns / .png / .svg)
     std::optional<CliConfig> cli;              // per-OS optional CLI override (or explicit disable)
+    std::optional<std::vector<std::string>> url_schemes;  // per-OS custom URL scheme override (empty [] disables)
+    std::string default_install_dir;           // optional per-OS default installation directory template
     std::string on_conflict;                   // macOS universal merge policy: fail | arm64 | x64
     std::string lipo;                          // optional lipo executable path (default /usr/bin/lipo)
 };
@@ -41,6 +43,7 @@ struct Config {
     std::string entry;  // main executable, relative to the build output
     std::string icon;   // optional, relative to the build output
     std::optional<CliConfig> cli;  // optional companion CLI configuration
+    std::vector<std::string> url_schemes;  // optional custom URL schemes (deep linking, e.g. [myapp])
 
     std::string build_provider = "prebuilt";  // flutter | cmake | custom | prebuilt
     std::string build_mode = "release";
@@ -87,6 +90,10 @@ struct Config {
 
     std::string artifact_name;  // optional release filename prefix (defaults to sanitized app.name)
     int zstd_level = 19;
+
+    // Optional interactive installer preferences embedded into setup.json.
+    bool allow_custom_install_dir = true;
+    std::string default_install_dir;
 };
 
 [[nodiscard]] bool is_valid_artifact_name(std::string_view name) noexcept;

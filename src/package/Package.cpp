@@ -141,14 +141,15 @@ std::string serialize_manifest(const Manifest& m) {
         }
         files.push_back(std::move(fj));
     }
-    const json j = {{"_type", "manifest"},
-                    {"format_version", manifest_format_version},
-                    {"app", {{"id", m.app_id}, {"name", m.app_name}, {"version", m.version.to_string()}}},
-                    {"platform", {{"os", m.os}, {"arch", m.arch}}},
-                    {"entry", m.entry},
-                    {"created", platform::format_rfc3339(m.created)},
-                    {"totals", {{"entries", m.files.size()}, {"bytes", m.total_bytes()}}},
-                    {"files", files}};
+    json j = {{"_type", "manifest"},
+              {"format_version", manifest_format_version},
+              {"app", {{"id", m.app_id}, {"name", m.app_name}, {"version", m.version.to_string()}}},
+              {"platform", {{"os", m.os}, {"arch", m.arch}}},
+              {"entry", m.entry},
+              {"created", platform::format_rfc3339(m.created)},
+              {"totals", {{"entries", m.files.size()}, {"bytes", m.total_bytes()}}},
+              {"files", files}};
+    if (!m.url_schemes.empty()) j["url_schemes"] = m.url_schemes;
     return j.dump(1) + "\n";
 }
 
@@ -167,6 +168,15 @@ Result<Manifest> parse_manifest(std::string_view payload) {
         m.os = j.at("platform").at("os").get<std::string>();
         m.arch = j.at("platform").at("arch").get<std::string>();
         m.entry = j.at("entry").get<std::string>();
+        if (const auto us = j.find("url_schemes"); us != j.end() && !us->is_null()) {
+            if (!us->is_array()) return fail(Errc::corrupt, "manifest: url_schemes must be an array");
+            std::vector<std::string> raw_schemes;
+            for (const auto& item : *us) {
+                if (!item.is_string()) return fail(Errc::corrupt, "manifest: url_schemes entries must be strings");
+                raw_schemes.push_back(item.get<std::string>());
+            }
+            DIST_ASSIGN(m.url_schemes, normalize_url_schemes(raw_schemes));
+        }
         if (const auto c = j.find("created"); c != j.end() && c->is_string()) {
             DIST_ASSIGN(m.created, platform::parse_rfc3339(c->get<std::string>()));
         }
@@ -283,6 +293,7 @@ Result<PackResult> create_package(const PackOptions& o, const crypto::SecretKey&
     m.os = o.os;
     m.arch = o.arch;
     m.entry = o.entry;
+    DIST_ASSIGN(m.url_schemes, normalize_url_schemes(o.url_schemes));
     m.created = o.mtime;
     DIST_ASSIGN(m.files, scan_tree(o.input_dir, o.os));
     if (m.files.empty()) return fail(Errc::invalid_argument, "input directory is empty");

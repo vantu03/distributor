@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.0.8
+
+- **Pre-download Preflight Check (`distributor_preflight` / `controller.runPreflight()`):**
+  - Verifies free user-accessible disk space on both staging and target volumes (subtracting any already-resumed `.partial` bytes), direct write permissions via atomic probe files (`O_CREAT|O_EXCL|O_NOFOLLOW` / `CREATE_NEW`), read-only mounts (`ST_RDONLY` / `FILE_READ_ONLY_VOLUME`), OS elevation capability (`osascript` on macOS `/Applications`, `pkexec` on Linux `/opt`), architecture compatibility, and `update.lock` status before downloading.
+  - Exposes structured `PreflightResult` (`requiredBytes`, `availableBytes`, `shortfallBytes`, `stagingWritable`, `installWritable`, `requiresElevation`, `readOnlyFilesystem`, `updateInProgress`, `issues`, `message`) and automatically runs fail-fast inside `download()` / `downloadUpdate()` before opening any HTTP connection.
+- **Structured Update Events (`distributor_event` / `controller.events`):**
+  - Added 22 typed lifecycle & diagnostic events (`check_*`, `preflight_*`, `download_started`, `download_retry` with attempt & HTTP status, `download_paused`, `download_resumed`, `download_completed`, `download_failed`, `download_cancelled`, `verify_*`, `delta_fallback`, `stage_*`, `apply_*`, `healthy_marked`, `rollback_triggered`, `root_rotated`) via thread-safe FIFO `distributor_pop_event()`, push callback `distributor_set_event_callback()`, C++ SDK `Updater::on_event` / `drain_events()`, and Dart/Flutter `events` stream + `toAnalyticsMap()`.
+- **Custom URL Schemes / Deep Linking (`app.url_schemes` / `--url-scheme`):**
+  - Added RFC 3986 scheme validation + reserved-scheme denylist across CLI, `.distpkg` manifests, and native OS packagers: ownership-safe per-user Windows `HKCU\Software\Classes\<scheme>` protocol handlers, macOS `Info.plist` `CFBundleURLTypes` (validated with `plutil -lint`), and Linux `.desktop` `MimeType=x-scheme-handler/<scheme>;` + `update-desktop-database` (`-setup`, `.deb`, `.rpm`, `AppImage`).
+  - Surfaced registered schemes at runtime via `distributor_install_info.url_schemes` and `controller.urlSchemes`.
+- **Custom Install Directory (`install.allow_custom_dir` / `default_dir` / `--install-dir`):**
+  - Interactive desktop `-setup` installers support user-chosen installation directories via native OS folder pickers (Windows `IFileOpenDialog`, Linux `zenity`/`kdialog`, macOS `osascript`) and CLI `--install-dir`, with path-safety, forbidden system-path (including macOS `/private/*` symlinks), disk-space, and strict user-data-isolation validation, plus automatic discovery of existing custom installs on upgrade, repair, and uninstall.
+- **Cooperative Download Pause & Resume (`distributor_operation_pause` / `resume` / `is_paused`):**
+  - Pausing an active download flushes `.partial` to disk, closes the HTTP/TCP socket cleanly (zero idle connection timeouts, 0% CPU), freezes active `elapsed` duration, zeroes `bytesPerSecond`, clears ETA, and emits `DownloadStage.paused` (`UpdatePhase.paused`) + `download_paused`.
+  - Resuming emits `download_resumed` and continues via HTTP `Range: bytes=<offset>-` (`206 Partial Content`, with clean reset to byte `0` when servers ignore Range and reply `200 OK`) while keeping wire speed isolated from `resumedBytes`. Cancelling or destroying while paused wakes immediately with zero deadlock and preserves `.partial`.
+- **Backwards-compatible C ABI v1 expansion (`45 → 57` exported symbols):** Zero breaking changes to existing ABI v1 callers; published `v1.0.8` SDK & CLI archives across all 6 desktop targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `windows-arm64`) and `distributor_flutter 1.0.8` on pub.dev.
+
 ## 1.0.7
 
 - **Single-source-of-truth Core progress & update lifecycle (`C++ Core → C ABI → C++ SDK → Dart/Flutter SDK`):**

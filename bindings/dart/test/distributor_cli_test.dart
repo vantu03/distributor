@@ -390,7 +390,7 @@ void main() {
         reason:
             'stderr: ${versionResult.stderr}\nstdout: ${versionResult.stdout}',
       );
-      expect(versionResult.stdout.toString().trim(), contains('1.0.7'));
+      expect(versionResult.stdout.toString().trim(), contains('1.0.8'));
 
       final cfgPath = p.join(tmp.path, 'distributor.yaml');
       final initResult = await Process.run('dart', [

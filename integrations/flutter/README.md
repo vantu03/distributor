@@ -6,7 +6,7 @@
 
 **Native application updater & packager for Flutter with full self-managed UI
 control**, backed by [Distributor](https://github.com/vantu03/distributor)'s
-C++26 core (`libdistributor`, ISO C11 ABI v1, 45 exported symbols).
+C++26 core (`libdistributor`, ISO C11 ABI v1, 57 exported symbols).
 
 Your Flutter app builds and owns **100% of its update UI** (Cupertino, Material,
 Fluent, or fully custom), while Distributor Core serves as the single native
@@ -47,12 +47,32 @@ formats bytes, MB/s, ETA, and stage labels directly from Core's
 - **Single-source-of-truth Core progress (`DownloadProgress` & `DownloadStage`):**
   C++ Core computes `receivedBytes`, `totalBytes` (`0` when unknown),
   `resumedBytes`, smoothed wire-only `bytesPerSecond` (never inflated by resumed
-  bytes), `elapsed`, `remainingSeconds` (ETA), `stage` (`downloading`,
+  bytes), `elapsed`, `remainingSeconds` (ETA), `stage` (`downloading`, `paused`,
   `verifying`, `applyingDelta`, `fallingBackToFull`, `extracting`, `completed`),
   and `usingDelta`, throttled at ~100 ms via monotonic clock while delivering
   every stage transition and terminal event immediately. `completed` is emitted
   **only after** verification, delta patching or extraction, and atomic state
   commit succeed.
+- **Cooperative Download Pause & Resume (`pauseDownload()` / `resumeDownload()`):**
+  Pauses active downloads cleanly in Core — flushing `.partial` to disk,
+  closing the HTTP/TCP socket, freezing active `elapsed` time, zeroing
+  `bytesPerSecond`, and emitting `UpdatePhase.paused` / `DownloadStage.paused`
+  + `downloadPaused` — then resumes via HTTP Range (`206 Partial Content`, with
+  automatic `200 OK` fallback if the server ignores Range) and supports instant
+  cancellation while paused without losing `.partial`.
+- **Pre-download Preflight Check (`runPreflight()` / `PreflightResult`):**
+  Verifies free disk space (on both staging and target volumes, subtracting
+  already-resumed `.partial` bytes), real OS write permissions & read-only
+  mounts, elevation requirements (`osascript` / `pkexec`), and active lock
+  state before downloading. Core also runs preflight automatically inside
+  `downloadUpdate()` to fail fast (`isDiskFull` / `isPermissionDenied`) before
+  transferring any bytes.
+- **Structured Update Events (`controller.events` / `DistributorEvent`):**
+  Broadcasts 22 typed Core lifecycle & diagnostic events (`download_retry` with
+  attempt & HTTP status, `download_paused`, `download_resumed`,
+  `delta_fallback`, `preflight_failed`, `verify_failed`, `stage_completed`,
+  `rollback_triggered`, etc.) with `toAnalyticsMap()` ready for Firebase
+  Analytics, Sentry, or app audit logs.
 - **App-owned backend APIs or `manifest.json`:** Query your own backend with
   `Dio`/`http` and pass typed fields into
   `evaluateUpdate(DistributorRemoteRelease(...))`, or point `checkForUpdates()`
@@ -71,6 +91,19 @@ formats bytes, MB/s, ETA, and stage labels directly from Core's
   `DistributorClient.getUserPathsForApp(appId)` return OS-standard data, config,
   and cache directories strictly outside `installRoot` so updates never
   overwrite databases/projects and uninstall preserves user data by default.
+- **Custom URL Schemes (Deep Linking):** Set `app.url_schemes` in
+  `distributor.yaml` (or pass `--url-scheme`) to register per-user Windows
+  `HKCU\Software\Classes\<scheme>` handlers, inject `CFBundleURLTypes` into
+  macOS `.app/Contents/Info.plist`, and configure Linux `.desktop`
+  `x-scheme-handler/<scheme>` across `-setup`, `.deb`, `.rpm`, and `AppImage`,
+  with automatic refresh on upgrade, ownership-safe uninstall, and runtime
+  inspection via `controller.urlSchemes`.
+- **Custom Install Directory:** Interactive desktop setup installers let users
+  choose a custom install folder (Windows `IFileOpenDialog`, Linux
+  `zenity`/`kdialog`, macOS `osascript`, or CLI `--install-dir DIR`), enforce
+  path-safety / disk-space / user-data-isolation checks, auto-discover existing
+  custom installs on upgrade and uninstall, and expose the active path via
+  `controller.installInfo.installRoot`.
 
 ### Explicit Non-Goals
 - **No forced UI library or themes:** Dialogs, progress bars, release-note
@@ -90,14 +123,14 @@ Desktop targets automatically download the SHA-256-verified prebuilt
 `DISTRIBUTOR_SDK.json`) and cache it in `.dart_tool/hooks_runner/shared/` for
 offline reuse. Mobile and Web bundle **zero** native binaries.
 
-| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.7`) | Verification Status |
+| Target | In-App Self-Update | Prebuilt SDK Size (`v1.0.8`) | Verification Status |
 | --- | --- | --- | --- |
-| **Windows x64** | Yes (`-setup.exe`, detached updater, WinHTTP Range resume + `Content-Length`, rollback) | `775 KB` (static `/MT`) | **Natively tested on Windows 11 x64** (`14/14` CTest, `45/45` ABI, Dart `14/14` + Flutter `21/21`) |
-| **Windows ARM64** | Yes (same as Windows x64) | `701 KB` (static `/MT`) | **Cross-compiled + PE/ABI verified** (native ARM64 hardware runtime pending) |
-| **macOS ARM64** | Yes (`.app` via `.dmg`/`.pkg`/`.zip`, `renamex_np` swap + rollback) | `1.1 MB` (macOS 13.3+) | **Natively tested on Apple Silicon** (`13/13` CTest, `45/45` ABI, live GitHub delta upgrade, Dart `14/14` + Flutter `21/21`) |
-| **macOS x64** | Yes (same as macOS ARM64) | `1.2 MB` (macOS 13.3+) | **`x86_64` slice & Universal verified on Apple Silicon** (native Intel runtime pending) |
-| **Linux x64** | Yes (`-setup` zero-`sudo`, portable `.tar.zst`, `.deb`/`.rpm` via `pkexec` with non-root relaunch) | `1.8 MB` (static `libstdc++` + `curl[mbedtls]`) | **Natively tested on Linux x64** (`14/14` CTest, `45/45` ABI, live GitHub delta upgrade, Dart `14/14` + Flutter `21/21`) |
-| **Linux ARM64** | Yes (same as Linux x64) | `1.6 MB` (`libc`/`libm` only) | **Cross-compiled + QEMU verified** (`4/4` QEMU CTest + `45/45` ABI; native ARM64 hardware pending) |
+| **Windows x64** | Yes (`-setup.exe`, detached updater, WinHTTP Range & pause/resume, rollback) | `800 KB` (static `/MT`) | **Natively tested on Windows 11 x64** (`19/19` CTest, `57/57` ABI, Dart `18/18` + Flutter `25/25`) |
+| **Windows ARM64** | Yes (same as Windows x64) | `727 KB` (static `/MT`) | **Cross-compiled + `57/57` `AA64` PE/ABI verified** (native ARM64 hardware runtime pending) |
+| **macOS ARM64** | Yes (`.app` via `.dmg`/`.pkg`/`.zip`, `renamex_np` swap + rollback) | `1.1 MB` (macOS 13.3+) | **Natively tested on Apple Silicon** (`18/18` CTest, `57/57` ABI, live GitHub delta upgrade, Dart `18/18` + Flutter `25/25`) |
+| **macOS x64** | Yes (same as macOS ARM64) | `1.3 MB` (macOS 13.3+) | **`x86_64` slice & `57/57` ABI verified on Apple Silicon** (native Intel runtime pending) |
+| **Linux x64** | Yes (`-setup` zero-`sudo`, portable `.tar.zst`, `.deb`/`.rpm` via `pkexec` with non-root relaunch) | `1.8 MB` (static `libstdc++` + `curl[mbedtls]`) | **Natively tested on Linux x64** (`19/19` CTest, `57/57` ABI, live GitHub delta upgrade, Dart `18/18` + Flutter `25/25`) |
+| **Linux ARM64** | Yes (same as Linux x64) | `1.7 MB` (`libc`/`libm` only) | **Cross-compiled + QEMU verified** (`13/13` QEMU CTest + `57/57` ABI; native ARM64 hardware pending) |
 | **iOS / Android / Web** | Check-only (`inAppInstallSupported == false`, data only) | `0 B` | **Unit tested** across Linux, Windows, and macOS |
 
 **Requirements:** Dart SDK `^3.14.0`, Flutter `>=3.24.0` (with Dart Native
@@ -121,7 +154,7 @@ compiler.
 
 ```yaml
 dependencies:
-  distributor_flutter: ^1.0.7
+  distributor_flutter: ^1.0.8
 ```
 
 ### Built-In Dart CLI (`dart run distributor_flutter:distributor`)
@@ -217,8 +250,15 @@ Future<void> checkAndStageWithOwnApi() async {
 
   final update = controller.evaluateUpdate(release);
 
-  // Stage 2: Your UI waits for explicit user confirmation.
+  // Stage 2: Run Core preflight (disk space + write permissions) before downloading.
   if (update != null && update.hasUpdate && update.inAppInstallSupported) {
+    final preflight = controller.runPreflight();
+    if (!preflight.ok) {
+      // Surface preflight.shortfallBytes / preflight.issues / preflight.message in your UI.
+      print('Preflight blocked: ${preflight.message}');
+      controller.dispose();
+      return;
+    }
     // Stage 3: Native download with Core progress (`controller.progress`) and auto-fallback.
     // Ends in `UpdatePhase.readyToApply` without restarting the app automatically.
     final staged = await controller.downloadUpdate();

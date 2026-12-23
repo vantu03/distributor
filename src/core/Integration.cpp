@@ -4,6 +4,8 @@
 #include "core/Install.hpp"
 
 #include "foundation/Fs.hpp"
+#include "foundation/Process.hpp"
+#include "package/Metadata.hpp"
 
 #include <format>
 
@@ -37,9 +39,24 @@ std::string sanitize_value(std::string_view v) {
     return out;
 }
 
+void refresh_desktop_database(const stdfs::path& applications_dir) {
+    std::error_code ec;
+    if (!stdfs::is_directory(applications_dir, ec)) return;
+    for (const char* candidate : {"/usr/bin/update-desktop-database", "/usr/local/bin/update-desktop-database"}) {
+        if (stdfs::is_regular_file(candidate, ec)) {
+            process::SpawnOptions o;
+            o.executable = candidate;
+            o.args = {"-q", applications_dir.string()};
+            (void)process::run(o);
+            return;
+        }
+    }
+}
+
 }  // namespace
 
 Result<> register_application(const DesktopEntry& e) {
+    DIST_ASSIGN(const auto schemes, package::normalize_url_schemes(e.url_schemes));
     DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
     const stdfs::path dir = data / "applications";
     DIST_TRY(fs::create_directories(dir));
@@ -68,23 +85,59 @@ Result<> register_application(const DesktopEntry& e) {
     content += "TryExec=" + sanitize_value(fs::to_utf8(e.launcher)) + "\n";
     if (!icon_value.empty()) content += "Icon=" + sanitize_value(icon_value) + "\n";
     content += "Terminal=false\nCategories=Utility;\n";
+    if (!schemes.empty()) {
+        content += "MimeType=";
+        for (const auto& s : schemes) {
+            content += "x-scheme-handler/" + s + ";";
+        }
+        content += "\n";
+    }
     content += "StartupWMClass=" + sanitize_value(e.app_id) + "\n";
     content += "X-Distributor-AppId=" + sanitize_value(e.app_id) + "\n";
     content += "X-Distributor-Version=" + sanitize_value(e.version) + "\n";
-    return fs::write_file_atomic(dir / fs::from_utf8(e.app_id + ".desktop"), content);
+    DIST_TRY(fs::write_file_atomic(dir / fs::from_utf8(e.app_id + ".desktop"), content));
+    if (!schemes.empty() || !e.previous_url_schemes.empty()) {
+        refresh_desktop_database(dir);
+    }
+    return {};
 }
 
-Result<> unregister_application(std::string_view app_id) {
+Result<> unregister_application(std::string_view app_id, const std::vector<std::string>& url_schemes) {
     DIST_ASSIGN(const stdfs::path data, platform::user_data_dir());
     const stdfs::path dir = data / "applications";
     std::error_code ec;
-    stdfs::remove(dir / fs::from_utf8(std::string(app_id) + ".desktop"), ec);
+    const bool removed = stdfs::remove(dir / fs::from_utf8(std::string(app_id) + ".desktop"), ec);
     std::error_code iec;
     stdfs::remove(data / "icons" / "hicolor" / "scalable" / "apps" / fs::from_utf8(std::string(app_id) + ".svg"), iec);
     iec.clear();
     stdfs::remove(data / "icons" / "hicolor" / "256x256" / "apps" / fs::from_utf8(std::string(app_id) + ".png"), iec);
     if (ec && ec != std::errc::no_such_file_or_directory) return fail_system(ec, "remove desktop entry");
+    if (removed || !url_schemes.empty()) {
+        refresh_desktop_database(dir);
+    }
     return {};
+}
+
+std::optional<stdfs::path> find_registered_install_root(std::string_view app_id) {
+    auto data = platform::user_data_dir();
+    if (!data) return std::nullopt;
+    const stdfs::path desktop = *data / "applications" / fs::from_utf8(std::string(app_id) + ".desktop");
+    auto text = fs::read_file(desktop, 256u << 10);
+    if (!text) return std::nullopt;
+    std::size_t pos = 0;
+    while (pos < text->size()) {
+        const auto nl = text->find('\n', pos);
+        std::string_view line = (nl == std::string::npos) ? std::string_view(*text).substr(pos)
+                                                          : std::string_view(*text).substr(pos, nl - pos);
+        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+        if (line.starts_with("TryExec=")) {
+            const stdfs::path launcher = fs::from_utf8(line.substr(8));
+            if (launcher.is_absolute() && launcher.has_parent_path()) return launcher.parent_path();
+        }
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return std::nullopt;
 }
 
 #elif defined(__APPLE__)
@@ -101,7 +154,7 @@ Result<> register_application(const DesktopEntry& e) {
     return {};
 }
 
-Result<> unregister_application(std::string_view app_id) {
+Result<> unregister_application(std::string_view app_id, const std::vector<std::string>&) {
     DIST_ASSIGN(const stdfs::path home, platform::home_dir());
     std::error_code ec;
     stdfs::remove(home / "Applications" / fs::from_utf8(app_id), ec);
@@ -109,12 +162,24 @@ Result<> unregister_application(std::string_view app_id) {
     return {};
 }
 
+std::optional<stdfs::path> find_registered_install_root(std::string_view app_id) {
+    auto home = platform::home_dir();
+    if (!home) return std::nullopt;
+    const stdfs::path link_path = *home / "Applications" / fs::from_utf8(app_id);
+    std::error_code ec;
+    if (!stdfs::is_symlink(stdfs::symlink_status(link_path, ec))) return std::nullopt;
+    const stdfs::path target = stdfs::read_symlink(link_path, ec);
+    if (ec || target.empty() || !target.has_parent_path()) return std::nullopt;
+    return target.parent_path();
+}
+
 #elif !defined(_WIN32)
 
 Result<> register_application(const DesktopEntry&) {
     return fail(Errc::unsupported, "desktop integration is not implemented for this platform yet");
 }
-Result<> unregister_application(std::string_view) { return {}; }
+Result<> unregister_application(std::string_view, const std::vector<std::string>&) { return {}; }
+std::optional<stdfs::path> find_registered_install_root(std::string_view) { return std::nullopt; }
 
 #endif
 

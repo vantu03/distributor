@@ -21,6 +21,7 @@ enum class ProgressStage : std::int32_t {
     falling_back_to_full = 3,
     extracting = 4,
     completed = 5,
+    paused = 6,
 };
 
 struct UpdateProgress {
@@ -64,6 +65,9 @@ public:
     void set_using_delta(bool using_delta) noexcept { using_delta_ = using_delta; }
 
     void on_transfer(const net::TransferEvent& ev, TimePoint now = Clock::now()) {
+        if (is_paused_) {
+            resume(now);
+        }
         const bool stage_changed = !has_emitted_ || stage_ != ProgressStage::downloading;
         stage_ = ProgressStage::downloading;
 
@@ -102,8 +106,34 @@ public:
         emit(now, force);
     }
 
+    void pause(std::uint64_t received_bytes, std::uint64_t known_total, TimePoint now = Clock::now()) {
+        if (!is_paused_) {
+            is_paused_ = true;
+            pause_started_ = now;
+        }
+        stage_ = ProgressStage::paused;
+        received_bytes_ = received_bytes;
+        if (known_total > 0) {
+            total_bytes_ = known_total;
+        }
+        reset_speed_estimator();
+        emitted_stage_end_ = false;
+        emit(now, true);
+    }
+
+    void resume(TimePoint now = Clock::now()) {
+        if (is_paused_) {
+            if (now > pause_started_) {
+                paused_accumulated_ += std::chrono::duration_cast<Milliseconds>(now - pause_started_);
+            }
+            is_paused_ = false;
+        }
+        reset_speed_estimator();
+    }
+
     void begin_stage(ProgressStage stage, bool using_delta, std::uint64_t total_bytes,
                      TimePoint now = Clock::now()) {
+        if (is_paused_) resume(now);
         stage_ = stage;
         using_delta_ = using_delta;
         received_bytes_ = 0;
@@ -239,10 +269,15 @@ private:
         snap.received_bytes = received_bytes_;
         snap.total_bytes = total_bytes_;
         snap.resumed_bytes = resumed_bytes_;
-        snap.elapsed_ms = now >= start_time_
-                              ? static_cast<std::uint64_t>(
-                                    std::chrono::duration_cast<Milliseconds>(now - start_time_).count())
-                              : 0;
+        const auto raw_elapsed = now >= start_time_
+                                     ? std::chrono::duration_cast<Milliseconds>(now - start_time_)
+                                     : Milliseconds{0};
+        Milliseconds paused_total = paused_accumulated_;
+        if (is_paused_ && now > pause_started_) {
+            paused_total += std::chrono::duration_cast<Milliseconds>(now - pause_started_);
+        }
+        const auto active_elapsed = raw_elapsed > paused_total ? (raw_elapsed - paused_total) : Milliseconds{0};
+        snap.elapsed_ms = static_cast<std::uint64_t>(active_elapsed.count());
         snap.bytes_per_second = bytes_per_second_;
         snap.remaining_seconds = remaining_seconds_;
 
@@ -263,6 +298,9 @@ private:
     TimePoint start_time_;
     TimePoint last_emit_time_;
     TimePoint last_wire_byte_time_{};
+    TimePoint pause_started_{};
+    Milliseconds paused_accumulated_{0};
+    bool is_paused_ = false;
 
     ProgressStage stage_ = ProgressStage::downloading;
     bool using_delta_ = false;

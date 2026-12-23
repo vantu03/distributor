@@ -126,6 +126,10 @@ std::string serialize_state(const InstallState& s) {
                                 {"attempts", s.trial->attempts},
                                 {"max_attempts", s.trial->max_attempts}}
                          : json(nullptr);
+    if (!s.url_schemes.empty()) j["url_schemes"] = s.url_schemes;
+    if (!s.icon.empty()) j["icon"] = s.icon;
+    if (!s.publisher.empty()) j["publisher"] = s.publisher;
+    if (s.desktop_integrated) j["desktop_integrated"] = true;
     if (!s.target_path.empty()) j["target_path"] = s.target_path;
     return j.dump(2) + "\n";
 }
@@ -164,6 +168,18 @@ Result<InstallState> parse_state(std::string_view text) {
         s.updated_at = j.value("updated_at", std::int64_t{0});
         s.last_error = j.value("last_error", std::string());
         s.auto_update = j.value("auto_update", false);
+        if (const auto us = j.find("url_schemes"); us != j.end() && !us->is_null()) {
+            if (!us->is_array()) return fail(Errc::corrupt, "install state: url_schemes must be an array");
+            std::vector<std::string> raw_schemes;
+            for (const auto& item : *us) {
+                if (!item.is_string()) return fail(Errc::corrupt, "install state: url_schemes entries must be strings");
+                raw_schemes.push_back(item.get<std::string>());
+            }
+            DIST_ASSIGN(s.url_schemes, package::normalize_url_schemes(raw_schemes));
+        }
+        s.icon = j.value("icon", std::string());
+        s.publisher = j.value("publisher", std::string());
+        s.desktop_integrated = j.value("desktop_integrated", false);
         s.target_path = j.value("target_path", std::string());
         // Versions are used as directory names: validate them strictly.
         for (const std::string* v : {&s.current, &s.last_known_good}) {
@@ -219,11 +235,21 @@ Result<> activate_pending(InstallState& s, const Layout& layout) {
         return {};
     }
     // Only a version that completed its trial is a rollback target.
+    const std::string prev = s.current;
     if (!s.trial) s.last_known_good = s.current;
     s.current = next;
+    std::vector<std::string> prev_manifest_schemes;
+    if (auto prev_raw = fs::read_file(layout.manifest_file(prev), 16u << 20); prev_raw) {
+        if (auto pm = package::parse_manifest(*prev_raw); pm) {
+            prev_manifest_schemes = std::move(pm->url_schemes);
+        }
+    }
     if (auto raw = fs::read_file(layout.manifest_file(next), 16u << 20); raw) {
-        if (auto m = package::parse_manifest(*raw); m && !m->arch.empty()) {
-            s.arch = m->arch;
+        if (auto m = package::parse_manifest(*raw); m) {
+            if (!m->arch.empty()) s.arch = m->arch;
+            if (!m->url_schemes.empty() || !prev_manifest_schemes.empty()) {
+                s.url_schemes = m->url_schemes;
+            }
         }
     }
     s.trial = Trial{next, 0, default_max_trial_attempts};

@@ -83,9 +83,20 @@ TEST_CASE("untrusted parsers survive 2000 deterministic fuzz mutations without c
         R"({"format_version":1,"app_id":"com.example.fuzz","channel":"stable","version":"1.2.0","platforms":)"
         R"({"linux-x64":{"download_url":"packages/app.distpkg","sha256":")" +
         std::string(64, 'd') + R"(","size":100,"signature":"AAAA","in_app_install":true}}})";
-    const std::string seed_state = core::serialize_state(
-        core::InstallState{"com.example.fuzz", "F", "stable", "linux", "x64", "app", "app", "", "distributor", "1.0.0",
-                           "1.0.0", std::nullopt, std::nullopt, {}, 0, 1, 0, 0, "", false, "", "", "", ""});
+    core::InstallState fuzz_state;
+    fuzz_state.app_id = "com.example.fuzz";
+    fuzz_state.app_name = "F";
+    fuzz_state.channel = "stable";
+    fuzz_state.os = "linux";
+    fuzz_state.arch = "x64";
+    fuzz_state.launcher = "app";
+    fuzz_state.entry = "app";
+    fuzz_state.install_kind = "distributor";
+    fuzz_state.current = "1.0.0";
+    fuzz_state.last_known_good = "1.0.0";
+    fuzz_state.root_version = 1;
+    fuzz_state.url_schemes = {"fuzzapp"};
+    const std::string seed_state = core::serialize_state(fuzz_state);
     std::string seed_pe(512, '\0');
     seed_pe[0] = 'M';
     seed_pe[1] = 'Z';

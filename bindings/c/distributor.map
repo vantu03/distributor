@@ -20,6 +20,10 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_remote_release_init;
     distributor_evaluate_update;
     distributor_get_update_info;
+    distributor_preflight_options_init;
+    distributor_preflight_result_init;
+    distributor_preflight_result_free;
+    distributor_preflight;
     distributor_download;
     distributor_progress_info_init;
     distributor_download_ex;
@@ -28,6 +32,9 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_download_async;
     distributor_download_async_ex;
     distributor_operation_pop_progress;
+    distributor_operation_pause;
+    distributor_operation_resume;
+    distributor_operation_is_paused;
     distributor_operation_cancel;
     distributor_operation_wait;
     distributor_operation_error;
@@ -45,6 +52,11 @@ DISTRIBUTOR_C_ABI_1 {
     distributor_uninstall_options_init;
     distributor_uninstall;
     distributor_pop_log;
+    distributor_event_type_name;
+    distributor_event_init;
+    distributor_event_free;
+    distributor_pop_event;
+    distributor_set_event_callback;
   local:
     *;
 };
